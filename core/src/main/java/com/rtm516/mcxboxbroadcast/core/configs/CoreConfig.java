@@ -38,14 +38,14 @@ public interface CoreConfig {
     @ConfigSerializable
     interface SessionConfig {
         @Comment("""
-            The address of the server to relay joins to
-            auto uses the address Geyser is bound to, or 127.0.0.1 for standalone""")
+            The hostname or IP address of the NetherNet HTTP(S) signaling endpoint for joins
+            auto uses Geyser's bind address locally, or 127.0.0.1 for standalone""")
         @DefaultString("auto")
         String remoteAddress();
 
         @Comment("""
-            The port of the server to relay joins to
-            auto uses Geyser's Bedrock port, or 19132 for standalone""")
+            The TCP port that serves /v1/join, often 443 for an external signaling provider
+            auto uses Geyser's built-in signaling port, or 19132 for standalone""")
         @DefaultString("auto")
         String remotePort();
 
@@ -56,12 +56,12 @@ public interface CoreConfig {
         @NumericRange(from = 20, to = Integer.MAX_VALUE)
         int updateInterval();
 
-        @Comment("Should we query the bedrock server to sync the session information")
+        @Comment("Fetch the session name and player count from the signaling endpoint. Joins still use that endpoint when this is disabled.")
         @ExcludePlatform(platforms = {"Extension"})
         @DefaultBoolean(true)
         boolean queryServer();
 
-        @Comment("Fallback to config values if all other server query methods fail")
+        @Comment("Use the configured session information when the signaling endpoint does not provide server status")
         @ExcludePlatform(platforms = {"Extension"})
         @DefaultBoolean(false)
         boolean configFallback();

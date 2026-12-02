@@ -2,6 +2,7 @@ package com.rtm516.mcxboxbroadcast.bootstrap.standalone;
 
 import com.rtm516.mcxboxbroadcast.core.BuildData;
 import com.rtm516.mcxboxbroadcast.core.Constants;
+import com.rtm516.mcxboxbroadcast.core.Logger;
 import com.rtm516.mcxboxbroadcast.core.SessionInfo;
 import com.rtm516.mcxboxbroadcast.core.SessionManager;
 import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
@@ -60,11 +61,6 @@ public class StandaloneMain {
         sessionInfo.setIp(ip.equals("auto") ? "127.0.0.1" : ip);
         sessionInfo.setPort(port.equals("auto") ? 19132 : Integer.parseInt(port));
 
-        // Fallback to the gamertag if the host name is empty
-        if (sessionInfo.getHostName().isEmpty()) {
-            sessionInfo.setHostName(sessionManager.getGamertag());
-        }
-
         // Sync the session info from the server if needed
         updateSessionInfo(sessionInfo);
 
@@ -88,6 +84,8 @@ public class StandaloneMain {
     }
 
     private static void createSession() throws SessionCreationException, SessionUpdateException {
+        var target = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
+        sessionManager.logger().info("Using NetherNet HTTP(S) signaling at " + PingUtil.endpointAddress(target));
         sessionManager.restartCallback(StandaloneMain::restart);
         boolean initialized = sessionManager.init(sessionInfo, config.friendSync());
 
@@ -116,8 +114,8 @@ public class StandaloneMain {
 
     private static void updateSessionInfo(SessionInfo sessionInfo) {
         if (config.session().queryServer()) {
+            var addressToPing = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
             try {
-                InetSocketAddress addressToPing = new InetSocketAddress(sessionInfo.getIp(), sessionInfo.getPort());
                 PongData pong = PingUtil.ping(addressToPing, 1500, TimeUnit.MILLISECONDS).get();
 
                 // Update the session information
@@ -131,27 +129,21 @@ public class StandaloneMain {
                 if (pong.gameType() >= 0 && pong.gameType() < gameModes.length) {
                     sessionInfo.setGameMode(gameModes[pong.gameType()]);
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException e) {
+                Logger sessionLogger = sessionManager.logger();
+                boolean useConfig = config.session().configFallback();
+                String fallback = useConfig ? " Using configured session information." : " Keeping the current session information.";
+                sessionLogger.warn(PingUtil.describeProbeFailure(addressToPing, e) + fallback);
+                sessionLogger.debug(sessionLogger.getStackTrace(e));
 
-                // Fallback to the gamertag if the host name is empty
-                if (sessionInfo.getHostName().isEmpty()) {
-                    sessionInfo.setHostName(sessionManager.getGamertag());
-                }
-            } catch (InterruptedException | ExecutionException e) {
-                if (config.session().configFallback()) {
-                    sessionManager.logger().error("Failed to ping server, falling back to config values", e);
-
+                if (useConfig) {
                     sessionInfo.setHostName(config.session().sessionInfo().hostName());
                     sessionInfo.setWorldName(config.session().sessionInfo().worldName());
                     sessionInfo.setPlayers(config.session().sessionInfo().players());
                     sessionInfo.setMaxPlayers(config.session().sessionInfo().maxPlayers());
                     sessionInfo.setGameMode(config.session().sessionInfo().gameMode());
-
-                    // Fallback to the gamertag if the host name is empty
-                    if (sessionInfo.getHostName().isEmpty()) {
-                        sessionInfo.setHostName(sessionManager.getGamertag());
-                    }
-                } else {
-                    sessionManager.logger().error("Failed to ping server", e);
                 }
             }
         }

@@ -51,9 +51,19 @@ docker run --rm -it -v /path/to/config:/opt/app/config ghcr.io/mcxboxbroadcast/s
 4. Follow the link and enter the code
 5. Login to the account you want to use
 6. Add the account as a friend on Xbox LIVE
-7. Edit the `config.yml` to have the correct ip and port for the target server
+7. Set `session.remote-address` and `session.remote-port` in `config.yml` to the target's NetherNet HTTP(S) signaling hostname and TCP port
 8. Restart the tool
 9. Check the friends tab ingame and you should see the server listed
+
+### NetherNet signaling endpoint
+
+The configured address must serve `/v1/join` over HTTP or HTTPS. Broadcaster sends join offers to this endpoint over TCP. The Bedrock gameplay port carries WebRTC traffic over UDP and may have a different port number.
+
+- With Geyser's built-in signaling, the extension's `auto` settings use the local bind address and Geyser's signaling TCP port. Geyser uses the Bedrock port by default. A standalone Broadcaster on the same host defaults to `127.0.0.1:19132`.
+- With external signaling such as Warden, set `remote-address` to the hostname assigned to your server and `remote-port` to its HTTPS port, usually `443`. If you use a tunnel, use the address and port that forward the signaling endpoint over TCP.
+- In standalone mode, `query-server: false` uses the configured session name and player counts. Player joins still use the signaling endpoint.
+
+If the server is missing from the Minecraft friends list, check that Broadcaster started and reported successful Xbox session creation. If the server is listed but players cannot join, try a direct Bedrock connection first and check the target's signaling startup log. A successful Xbox session can still point to an unavailable endpoint.
 
 ## Manager
 There is a web manager available for donators. After joining the relevent [GitHub sponsors](https://github.com/sponsors/rtm516) tier you will be able to access its builds at https://github.com/MCXboxBroadcast/Manager/releases

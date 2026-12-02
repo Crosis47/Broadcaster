@@ -11,6 +11,7 @@ import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.notifications.SlackNotificationManager;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
+import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
 import com.rtm516.mcxboxbroadcast.core.storage.FileStorageManager;
 import org.geysermc.event.subscribe.Subscribe;
 import org.geysermc.geyser.GeyserImpl;
@@ -24,6 +25,8 @@ import org.geysermc.geyser.api.extension.Extension;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.http.HttpTimeoutException;
 import java.util.concurrent.TimeUnit;
 
 public class MCXboxBroadcastExtension implements Extension {
@@ -167,8 +170,12 @@ public class MCXboxBroadcastExtension implements Extension {
                 }
             }
 
-            // Get the server port to relay joins to
-            int port = this.geyserApi().bedrockListener().port();
+            // Geyser can serve HTTP signaling on a separate TCP port.
+            var geyserConfig = GeyserImpl.getInstance().config();
+            int port = geyserConfig.bedrock().signaling().port();
+            if (port <= 0) {
+                port = this.geyserApi().bedrockListener().port();
+            }
             if (!config.session().remotePort().equals("auto")) {
                 port = Integer.parseInt(config.session().remotePort());
             }
@@ -178,12 +185,7 @@ public class MCXboxBroadcastExtension implements Extension {
             sessionInfo.setHostName(this.geyserApi().bedrockListener().secondaryMotd());
             sessionInfo.setWorldName(this.geyserApi().bedrockListener().primaryMotd());
             sessionInfo.setPlayers(this.geyserApi().onlineConnections().size());
-            sessionInfo.setMaxPlayers(GeyserImpl.getInstance().config().motd().maxPlayers()); // TODO Find API equivalent
-
-            // Fallback to the gamertag if the host name is empty
-            if (sessionInfo.getHostName().isEmpty()) {
-                sessionInfo.setHostName(sessionManager.getGamertag());
-            }
+            sessionInfo.setMaxPlayers(geyserConfig.motd().maxPlayers()); // TODO Find API equivalent
 
             sessionInfo.setIp(ip);
             sessionInfo.setPort(port);
@@ -194,7 +196,10 @@ public class MCXboxBroadcastExtension implements Extension {
 
     @Subscribe
     public void onShutdown(GeyserShutdownEvent event) {
-        sessionManager.shutdown();
+        SessionManager manager = sessionManager;
+        if (manager != null) {
+            manager.shutdown();
+        }
     }
 
     @Subscribe
@@ -209,15 +214,21 @@ public class MCXboxBroadcastExtension implements Extension {
 
         sessionInfo.setPlayers(event.playerCount());
         sessionInfo.setMaxPlayers(event.maxPlayerCount());
-
-        // Fallback to the gamertag if the host name is empty
-        if (sessionInfo.getHostName().isEmpty()) {
-            sessionInfo.setHostName(sessionManager.getGamertag());
-        }
     }
 
 
     private void createSession() {
+        var target = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
+        Logger sessionLogger = sessionManager.logger();
+        sessionLogger.info("Using NetherNet HTTP(S) signaling at " + PingUtil.endpointAddress(target));
+        PingUtil.probe(target, 10, TimeUnit.SECONDS).whenComplete((probe, error) -> {
+            if (error != null) {
+                sessionLogger.warn(PingUtil.describeProbeFailure(target, error)
+                    + " For a local target, check Geyser's built-in signaling startup log.");
+                sessionLogger.debug(sessionLogger.getStackTrace(error));
+            }
+        });
+
         // Create the Xbox session
         sessionManager.restartCallback(this::restart);
         try {
@@ -240,7 +251,13 @@ public class MCXboxBroadcastExtension implements Extension {
         try {
             sessionManager.updateSession(sessionInfo);
         } catch (SessionUpdateException e) {
-            sessionManager.logger().error("Failed to update session information!", e);
+            Logger sessionLogger = sessionManager.logger();
+            if (e.getCause() instanceof HttpTimeoutException) {
+                sessionLogger.warn("Xbox session update timed out. The next scheduled update will retry.");
+                sessionLogger.debug(sessionLogger.getStackTrace(e));
+            } else {
+                sessionLogger.error("Failed to update session information!", e);
+            }
         }
     }
 }
