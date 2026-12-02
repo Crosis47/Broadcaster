@@ -1,0 +1,91 @@
+package com.rtm516.mcxboxbroadcast.bootstrap.geyser;
+
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
+
+class GeyserRelayShutdownPackagingTest {
+    private static final String CORE_PACKAGE = "com.rtm516.mcxboxbroadcast.core.";
+    private static final String RELAY_CLASS = CORE_PACKAGE + "nethernet.HttpRelaySignaling";
+    private static final String SIGNALING_PACKAGE = "org.cloudburstmc.netty.channel.nethernet.signaling.";
+
+    @Test
+    void idleSessionShutsDownWithoutLoadingJoinOrLoginClasses() throws Exception {
+        URL jar = Path.of(System.getProperty("mcxboxbroadcast.extensionJar")).toUri().toURL();
+        var shuttingDown = new AtomicBoolean();
+        List<String> lateLookups = new ArrayList<>();
+
+        try (var extension = new URLClassLoader(new URL[]{jar}, ClassLoader.getPlatformClassLoader()) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (shuttingDown.get() && (name.equals(RELAY_CLASS + "$PendingOffer")
+                    || name.equals(CORE_PACKAGE + "SessionManager$PendingLogin")
+                    || name.equals(SIGNALING_PACKAGE + "NetherNetHTTPClientSignaling"))) {
+                    lateLookups.add(name);
+                    throw new ClassNotFoundException(name);
+                }
+                return super.findClass(name);
+            }
+        }) {
+            Class<?> loggerType = extension.loadClass(CORE_PACKAGE + "Logger");
+            Class<?> historyType = extension.loadClass(CORE_PACKAGE + "storage.StorageManager$PlayerHistoryStorage");
+            Object logger = Proxy.newProxyInstance(extension, new Class<?>[]{loggerType},
+                (proxy, method, args) -> method.getReturnType() == loggerType ? proxy : null);
+            BiConsumer<Object, Throwable> disconnected = (relay, cause) -> fail("Intentional shutdown must not request recovery");
+            Class<?> relayType = extension.loadClass(RELAY_CLASS);
+            Object relay = relayType.getConstructor(long.class, String.class, InetSocketAddress.class, historyType,
+                    boolean.class, loggerType, BiConsumer.class)
+                .newInstance(1L, "test", InetSocketAddress.createUnresolved("localhost", 19132), null, false, logger, disconnected);
+
+            Class<?> managerType = extension.loadClass(CORE_PACKAGE + "SessionManager");
+            Class<?> storageType = extension.loadClass(CORE_PACKAGE + "storage.StorageManager");
+            Class<?> notificationsType = extension.loadClass(CORE_PACKAGE + "notifications.NotificationManager");
+            Object manager = managerType.getConstructor(storageType, notificationsType, loggerType).newInstance(null, null, logger);
+            var signalingField = managerType.getSuperclass().getDeclaredField("signaling");
+            signalingField.setAccessible(true);
+            signalingField.set(manager, relay);
+            var shutdown = managerType.getMethod("shutdown");
+            var scheduledWorker = (ExecutorService) managerType.getMethod("scheduledThread").invoke(manager);
+            var loginWorkerField = managerType.getDeclaredField("loginExecutor");
+            loginWorkerField.setAccessible(true);
+            var loginWorker = (ExecutorService) loginWorkerField.get(manager);
+
+            Class<?> executorGroupType = extension.loadClass("io.netty.util.concurrent.EventExecutorGroup");
+            var isShuttingDown = executorGroupType.getMethod("isShuttingDown");
+            var shutdownGracefully = executorGroupType.getMethod("shutdownGracefully", long.class, long.class, TimeUnit.class);
+            var eventLoopField = extension.loadClass(SIGNALING_PACKAGE + "AbstractNetherNetXboxSignaling").getDeclaredField("eventLoopGroup");
+            eventLoopField.setAccessible(true);
+            ExecutorService eventLoop = (ExecutorService) eventLoopField.get(relay);
+
+            try {
+                shuttingDown.set(true);
+                shutdown.invoke(manager);
+                shutdown.invoke(manager);
+                assertEquals(List.of(), lateLookups);
+                assertTrue((boolean) isShuttingDown.invoke(eventLoop));
+                assertTrue(scheduledWorker.isShutdown());
+                assertTrue(loginWorker.isShutdown());
+            } finally {
+                shuttingDown.set(false);
+                scheduledWorker.shutdownNow();
+                loginWorker.shutdownNow();
+                shutdownGracefully.invoke(eventLoop, 0L, 0L, TimeUnit.SECONDS);
+                assertTrue(eventLoop.awaitTermination(8, TimeUnit.SECONDS));
+            }
+        }
+    }
+}
