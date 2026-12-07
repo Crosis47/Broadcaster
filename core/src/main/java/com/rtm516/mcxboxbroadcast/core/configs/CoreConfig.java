@@ -165,7 +165,10 @@ public interface CoreConfig {
         @DefaultString("")
         String webhookUrl();
 
-        @Comment("The message to send when the session is expired and needs to be updated")
+        @Comment("""
+            The message to send when the session is expired and needs to be updated.
+            The default template forwards a short-lived sign-in code. Use only a private webhook channel
+            you trust. Omit the second placeholder to keep the code in the local console only.""")
         @DefaultString("""
             <!here> Xbox Session expired, sign in again to update it.
             

@@ -2,6 +2,9 @@ package com.rtm516.mcxboxbroadcast.core;
 
 import com.google.gson.JsonParseException;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AgeVerificationException;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationCancelledException;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.XboxFriendsException;
 import com.rtm516.mcxboxbroadcast.core.models.friend.FriendAddResponse;
 import com.rtm516.mcxboxbroadcast.core.models.friend.FriendModifyResponse;
@@ -231,6 +234,17 @@ public class FriendManager {
      * This will also handle retrying requests if they fail due to rate limits or other errors
      */
     private void internalProcess() {
+        try {
+            processFriendChanges();
+        } catch (AuthenticationException e) {
+            logger.warn(e.getMessage());
+            if (!(e instanceof AuthenticationCancelledException || e instanceof AgeVerificationException)) {
+                internalScheduledFuture = sessionManager.scheduledThread().schedule(this::internalProcess, 15, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private void processFriendChanges() {
         int retryAfter = 0;
 
         // Initialize the cache if it is null
@@ -319,7 +333,10 @@ public class FriendManager {
                             }
 
                             logger.warn("Unable to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend due to restrictions on their account");
-                            sessionManager.notificationManager().sendFriendRestrictionNotification(entry.getValue(), entry.getKey());
+                            notifyFriendRestriction(entry.getValue(), entry.getKey());
+                            if (Thread.currentThread().isInterrupted()) {
+                                return;
+                            }
                         } else {
                             logger.warn("Failed to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend: (" + response.statusCode() + ") " + response.body());
                         }
@@ -382,6 +399,17 @@ public class FriendManager {
         // If we still have friends to add or remove then schedule another run after the retry after time
         if (!toAdd.isEmpty() || !toRemove.isEmpty()) {
             internalScheduledFuture = sessionManager.scheduledThread().schedule(this::internalProcess, retryAfter, TimeUnit.SECONDS);
+        }
+    }
+
+    private void notifyFriendRestriction(String username, String xuid) {
+        var notifications = sessionManager.notificationManager();
+        if (notifications != null) {
+            try {
+                notifications.sendFriendRestrictionNotification(username, xuid);
+            } catch (RuntimeException e) {
+                logger.warn("Could not send the friend restriction notification.");
+            }
         }
     }
 
@@ -460,6 +488,8 @@ public class FriendManager {
                     add(person.xuid, person.gamertag);
                 }
             }
+        } catch (AuthenticationException e) {
+            logger.warn(e.getMessage());
         } catch (JsonParseException | IOException | InterruptedException e) {
             logger.error("Failed to accept friend requests", e);
         }

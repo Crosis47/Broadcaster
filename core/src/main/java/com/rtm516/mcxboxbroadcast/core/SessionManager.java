@@ -6,6 +6,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
 import com.google.gson.Strictness;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.XboxFriendsException;
@@ -182,6 +183,9 @@ public class SessionManager extends SessionManagerCore {
                     return;
                 }
 
+                if (e instanceof AuthenticationException auth) {
+                    logger.warn("Sub-session " + id + ": " + auth.getMessage());
+                }
                 if (isNew) {
                     logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
                     if (e instanceof IOException) {
@@ -189,7 +193,12 @@ public class SessionManager extends SessionManagerCore {
                     }
                     deleteUnsavedSubSessionCache(id);
                 } else {
-                    logger.error("Failed to create sub-session " + id + ", retrying in " + retryDelaySeconds + " seconds", e);
+                    String message = "Failed to create sub-session " + id + ", retrying in " + retryDelaySeconds + " seconds";
+                    if (e instanceof AuthenticationException) {
+                        logger.warn(message);
+                    } else {
+                        logger.error(message, e);
+                    }
                     scheduleSubSessionRetry(id, retryDelaySeconds);
                 }
                 return;
@@ -351,12 +360,6 @@ public class SessionManager extends SessionManagerCore {
         accounts.add(this);
         accounts.addAll(subSessionManagers.values());
 
-        // Our own accounts never join, so don't expire them
-        Set<String> ownXuids = new HashSet<>();
-        for (SessionManagerCore account : accounts) {
-            ownXuids.add(account.getXuid());
-        }
-
         StorageManager.PlayerHistoryStorage playerHistory = storageManager().playerHistory();
         Instant expiry = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(friendSyncConfig.expiry().days()));
 
@@ -365,6 +368,11 @@ public class SessionManager extends SessionManagerCore {
         Map<SessionManagerCore, List<PeopleResponse.Person>> friends = new HashMap<>();
         Set<String> expired = new HashSet<>();
         try {
+            // Our own accounts never join, so don't expire them
+            Set<String> ownXuids = new HashSet<>();
+            for (SessionManagerCore account : accounts) {
+                ownXuids.add(account.getXuid());
+            }
             for (SessionManagerCore account : accounts) {
                 List<PeopleResponse.Person> accountFriends = account.friendManager().get();
                 friends.put(account, accountFriends);
@@ -384,6 +392,9 @@ public class SessionManager extends SessionManagerCore {
                     }
                 }
             }
+        } catch (AuthenticationException e) {
+            logger.warn(e.getMessage());
+            return;
         } catch (XboxFriendsException | IOException e) {
             logger.error("Failed to check friends for expiry", e);
             return;

@@ -45,6 +45,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -53,10 +55,12 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -171,17 +175,19 @@ class SessionLifecycleTest {
     }
 
     @Test
-    void replacementRelaysFreshPlayerOfferAndAnswer() throws Exception {
+    void replacementRelaysInterleavedOffersWithTheSameConnectionId() throws Exception {
         HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        CompletableFuture<String> offeredSdp = new CompletableFuture<>();
-        String answerSdp = "v=0\r\ns=target answer\r\n";
+        var postedPaths = new LinkedBlockingQueue<String>();
+        var offeredSdps = new LinkedBlockingQueue<String>();
         target.createContext("/v1/join", exchange -> {
             try (exchange) {
                 if (exchange.getRequestMethod().equals("GET")) {
                     exchange.sendResponseHeaders(200, -1);
                 } else {
-                    offeredSdp.complete(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-                    byte[] body = answerSdp.getBytes(StandardCharsets.UTF_8);
+                    postedPaths.add(exchange.getRequestURI().getPath());
+                    String sdp = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                    offeredSdps.add(sdp);
+                    byte[] body = ("v=0\r\ns=answer for " + sdp.split("\r\n")[1] + "\r\n").getBytes(StandardCharsets.UTF_8);
                     exchange.getResponseHeaders().set("Content-Type", "application/sdp");
                     exchange.sendResponseHeaders(200, body.length);
                     exchange.getResponseBody().write(body);
@@ -195,35 +201,57 @@ class SessionLifecycleTest {
             session.currentRelay().socket.close();
             clock.advance(Duration.ZERO);
             TestRelay replacement = session.currentRelay();
-            CompletableFuture<String> outgoingAnswer = new CompletableFuture<>();
+            var outgoingAnswers = new LinkedBlockingQueue<String>();
             replacement.socket.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
                 @Override
                 public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) {
                     if (message instanceof TextWebSocketFrame frame && frame.text().contains("CONNECTRESPONSE")) {
-                        outgoingAnswer.complete(frame.text());
+                        outgoingAnswers.add(frame.text());
                     }
                     ctx.write(message, promise);
                 }
             });
 
-            String offerSdp = "v=0\r\ns=player offer\r\n";
-            String message = Constants.GSON.toJson(Map.of("method", "Signaling_WebRtc_v1_0", "jsonrpc", "2.0",
-                "params", Map.of("message", "CONNECTREQUEST 123 " + offerSdp)));
-            String received = Constants.GSON.toJson(Map.of("method", "Signaling_ReceiveMessage_v1_0", "jsonrpc", "2.0", "id", 1,
-                "params", Map.of("From", "player-pmid", "Message", message)));
-            replacement.socket.writeInbound(new TextWebSocketFrame(received));
+            String firstSdp = "v=0\r\ns=first player\r\n";
+            String secondSdp = "v=0\r\ns=second player\r\n";
+            String firstCandidate = "candidate:1 1 UDP 10 192.0.2.1 19132 typ host";
+            String secondCandidate = "candidate:2 1 UDP 10 192.0.2.2 19132 typ host";
+            receiveSignal(replacement, "first", "CONNECTREQUEST 123 " + firstSdp);
+            receiveSignal(replacement, "second", "CONNECTREQUEST 123 " + secondSdp);
+            receiveSignal(replacement, "first", "CANDIDATEADD 123 " + firstCandidate);
+            receiveSignal(replacement, "stranger", "CONNECTERROR 123 6");
+            receiveSignal(replacement, "second", "CANDIDATEADD 123 " + secondCandidate);
+            receiveSignal(replacement, "second", "CANDIDATEADD 123 candidate:3 1 UDP 10 2001:db8::1 19132 typ host");
 
-            assertEquals(offerSdp, offeredSdp.get(12, TimeUnit.SECONDS));
-            var outgoing = JsonParser.parseString(outgoingAnswer.get(2, TimeUnit.SECONDS)).getAsJsonObject();
-            var directMessage = outgoing.getAsJsonObject("params");
-            assertEquals("player-pmid", directMessage.get("toPlayerId").getAsString());
-            var signal = JsonParser.parseString(directMessage.get("message").getAsString()).getAsJsonObject().getAsJsonObject("params");
-            assertEquals(replacement.getLocalNetworkId(), signal.get("netherNetId").getAsString());
-            assertEquals("CONNECTRESPONSE 123 " + answerSdp, signal.get("message").getAsString());
+            var expectedOffers = List.of(firstSdp + "a=" + firstCandidate + "\r\n", secondSdp + "a=" + secondCandidate + "\r\n");
+            var expectedAnswers = Map.of("first", "CONNECTRESPONSE 123 v=0\r\ns=answer for s=first player\r\n",
+                "second", "CONNECTRESPONSE 123 v=0\r\ns=answer for s=second player\r\n");
+            var answers = new HashMap<String, String>();
+            var actualOffers = new ArrayList<String>();
+            for (int i = 0; i < 2; i++) {
+                actualOffers.add(offeredSdps.poll(12, TimeUnit.SECONDS));
+                String frame = outgoingAnswers.poll(5, TimeUnit.SECONDS);
+                assertNotNull(frame, "Each sender should receive an answer");
+                var directMessage = JsonParser.parseString(frame).getAsJsonObject().getAsJsonObject("params");
+                var signal = JsonParser.parseString(directMessage.get("message").getAsString()).getAsJsonObject().getAsJsonObject("params");
+                assertEquals(replacement.getLocalNetworkId(), signal.get("netherNetId").getAsString());
+                assertNull(answers.put(directMessage.get("toPlayerId").getAsString(), signal.get("message").getAsString()));
+            }
+            assertTrue(actualOffers.containsAll(expectedOffers), actualOffers::toString);
+            assertEquals(2, new HashSet<>(postedPaths).size(), "The target must see distinct HTTP network IDs");
+            assertEquals(expectedAnswers, answers);
             assertEquals(1, session.rtas.size());
         } finally {
             target.stop(0);
         }
+    }
+
+    private static void receiveSignal(TestRelay relay, String sender, String signal) {
+        String message = Constants.GSON.toJson(Map.of("method", "Signaling_WebRtc_v1_0", "jsonrpc", "2.0",
+            "params", Map.of("message", signal)));
+        String received = Constants.GSON.toJson(Map.of("method", "Signaling_ReceiveMessage_v1_0", "jsonrpc", "2.0", "id", 1,
+            "params", Map.of("From", sender, "Message", message)));
+        relay.socket.writeInbound(new TextWebSocketFrame(received));
     }
 
     @Test
@@ -588,8 +616,10 @@ class SessionLifecycleTest {
         }
 
         @Override
-        HttpRelaySignaling newRelay(long netherNetId, String authorization) {
-            TestRelay relay = new TestRelay(this, netherNetId, authorization, relayFailure, blockRelay, onNextRelayConnect);
+        protected HttpRelaySignaling newRelay(long netherNetId, String authorization,
+                                             BiConsumer<HttpRelaySignaling, Throwable> disconnectListener) {
+            TestRelay relay = new TestRelay(this, netherNetId, authorization, relayFailure, blockRelay, onNextRelayConnect,
+                disconnectListener, new ArrayList<>());
             relays.add(relay);
             relayFailure = null;
             onNextRelayConnect = () -> {};
@@ -604,15 +634,12 @@ class SessionLifecycleTest {
         final boolean block;
         final Runnable onConnect;
 
-        TestRelay(TestSession manager, long networkId, String authorization, Throwable connectFailure, boolean block, Runnable onConnect) {
-            this(manager, networkId, authorization, connectFailure, block, onConnect, new ArrayList<>());
-        }
-
-        private TestRelay(TestSession manager, long networkId, String authorization, Throwable connectFailure, boolean block, Runnable onConnect, List<Throwable> failures) {
+        TestRelay(TestSession manager, long networkId, String authorization, Throwable connectFailure, boolean block, Runnable onConnect,
+                  BiConsumer<HttpRelaySignaling, Throwable> disconnectListener, List<Throwable> failures) {
             super(networkId, authorization, new InetSocketAddress(manager.sessionInfo.getIp(), manager.sessionInfo.getPort()), null, false, manager.logger,
                 (relay, cause) -> {
                     failures.add(cause);
-                    manager.onNetherNetClosed(relay, cause);
+                    disconnectListener.accept(relay, cause);
                 });
             this.channel = socket;
             this.failures = failures;

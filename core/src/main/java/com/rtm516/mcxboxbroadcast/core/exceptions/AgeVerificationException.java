@@ -1,6 +1,6 @@
 package com.rtm516.mcxboxbroadcast.core.exceptions;
 
-public class AgeVerificationException extends RuntimeException {
+public class AgeVerificationException extends AuthenticationException {
     public AgeVerificationException(String message, Throwable cause) {
         super(message, cause);
     }

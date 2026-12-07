@@ -9,6 +9,7 @@ import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
 import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.notifications.SlackNotificationManager;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
@@ -218,8 +219,9 @@ public class MCXboxBroadcastExtension implements Extension {
 
 
     private void createSession() {
+        SessionManager manager = sessionManager;
         var target = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
-        Logger sessionLogger = sessionManager.logger();
+        Logger sessionLogger = manager.logger();
         sessionLogger.info("Using NetherNet HTTP(S) signaling at " + PingUtil.endpointAddress(target));
         PingUtil.probe(target, 10, TimeUnit.SECONDS).whenComplete((probe, error) -> {
             if (error != null) {
@@ -230,14 +232,21 @@ public class MCXboxBroadcastExtension implements Extension {
         });
 
         // Create the Xbox session
-        sessionManager.restartCallback(this::restart);
+        manager.restartCallback(this::restart);
         try {
-            boolean initialized = sessionManager.init(sessionInfo, config.friendSync());
+            boolean initialized = manager.init(sessionInfo, config.friendSync());
             if (!initialized) {
                 // We assume an error has already been logged
                 this.setEnabled(false);
                 return;
             }
+        } catch (AuthenticationException e) {
+            sessionLogger.error(e.getMessage());
+            manager.shutdown();
+            if (sessionManager == manager) {
+                this.setEnabled(false);
+            }
+            return;
         } catch (SessionCreationException | SessionUpdateException e) {
             sessionManager.logger().error("Failed to create xbox session!", e);
             return;

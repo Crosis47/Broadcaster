@@ -2,7 +2,6 @@ package com.rtm516.mcxboxbroadcast.core;
 
 import com.github.mizosoft.methanol.Methanol;
 import com.google.gson.JsonParseException;
-import com.rtm516.mcxboxbroadcast.core.exceptions.AgeVerificationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
@@ -42,6 +41,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
 
 /**
  * Simple manager to authenticate and create sessions on Xbox
@@ -186,15 +186,7 @@ public abstract class SessionManagerCore {
 
         logger.info("Starting SessionManager...");
 
-        // Make sure we are logged in and get info
-        try {
-            BedrockAuthManager manager = getAuthManager();
-        } catch (AgeVerificationException e) {
-            logger.error("Authentication failed due to the account requiring age verification. Please login to xbox.com and complete the age verification process, then try again.");
-            logger.error("You can skip it/opt out and continue using the tool, but some features may not work correctly.");
-            shutdown();
-            return;
-        }
+        getAuthManager();
 
         logger.info("Successfully authenticated as " + getGamertag() + " (" + getXuid() + ") with " + socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS + " friends");
 
@@ -214,7 +206,8 @@ public abstract class SessionManagerCore {
             try {
                 Thread.sleep(5000); // TODO Do a real callback not just wait
             } catch (InterruptedException e) {
-                logger.error("Failed to wait for friendship to be processed", e);
+                Thread.currentThread().interrupt();
+                throw new SessionCreationException("Interrupted while waiting for Xbox friendships", e);
             }
         }
 
@@ -761,20 +754,23 @@ public abstract class SessionManagerCore {
      * @return The formatted XBL3.0 authentication header
      */
     public String getTokenHeader() {
-        try {
-            return getAuthManager().getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
-        } catch (Exception e) {
-            logger.error("Failed to get auth header", e);
-            return "";
-        }
+        return xboxAuthorization();
+    }
+
+    private String xboxAuthorization() {
+        return authManager.credential(credentialManager(),
+                manager -> manager.getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader());
+    }
+
+    private BedrockAuthManager credentialManager() {
+        BedrockAuthManager cached = authManager.getCachedManager();
+        return cached != null ? cached : getAuthManager();
     }
 
     final String sessionAuthorization() throws SessionUpdateException {
         String authorization;
         try {
-            BedrockAuthManager cached = authManager.getCachedManager();
-            BedrockAuthManager manager = cached != null ? cached : getAuthManager();
-            authorization = manager.getXboxLiveXstsToken().getUpToDate().getAuthorizationHeader();
+            authorization = xboxAuthorization();
         } catch (Exception e) {
             checkAuthFailure(e, "Xbox session authentication");
             throw new SessionUpdateException("Unable to get Xbox session authorization", e);
@@ -888,7 +884,7 @@ public abstract class SessionManagerCore {
         }
     }
 
-    void connectNetherNet(boolean repair) throws SessionCreationException, SessionUpdateException {
+    private void connectNetherNet(boolean repair) throws SessionCreationException, SessionUpdateException {
         ensureRunning();
         shutdownNetherNet();
 
@@ -907,7 +903,7 @@ public abstract class SessionManagerCore {
             throw new SessionCreationException("Minecraft signaling token did not contain a player messaging ID");
         }
 
-        HttpRelaySignaling replacement = newRelay(netherNetId, minecraftSession.getAuthorizationHeader());
+        HttpRelaySignaling replacement = newRelay(netherNetId, minecraftSession.getAuthorizationHeader(), this::onNetherNetClosed);
         try {
             // The dependency completes connect only after its authenticated TURN RPC succeeds.
             replacement.connect(null).get(Constants.WEBSOCKET_CONNECTION_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
@@ -955,22 +951,30 @@ public abstract class SessionManagerCore {
 
     MinecraftSession signalingCredentials() throws IOException, SessionRateLimitException {
         Duration cooldown = sessionApiCooldown();
-        BedrockAuthManager cached = authManager.getCachedManager();
         if (!cooldown.isZero()) {
+            BedrockAuthManager cached = authManager.getCachedManager();
             MinecraftSession token = cached == null ? null : cached.getMinecraftSession().getCached();
             if (token == null || token.isExpired()) {
                 throw new SessionRateLimitException("Minecraft signaling authentication", cooldown);
             }
             return token;
         }
-        BedrockAuthManager manager = cached != null ? cached : getAuthManager();
-        return manager.getMinecraftSession().getUpToDate();
+        return minecraftCredential();
     }
 
-    HttpRelaySignaling newRelay(long netherNetId, String authorization) {
+    private MinecraftSession minecraftCredential() {
+        return authManager.credential(credentialManager(), manager -> manager.getMinecraftSession().getUpToDate());
+    }
+
+    /**
+     * Creates a fresh, unconnected relay for initial setup or repair. A custom relay should
+     * pass the supplied disconnect listener to its constructor so the coordinator can repair it.
+     */
+    protected HttpRelaySignaling newRelay(long netherNetId, String authorization,
+                                         BiConsumer<HttpRelaySignaling, Throwable> disconnectListener) {
         return new HttpRelaySignaling(netherNetId, authorization,
             InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort()), storageManager.playerHistory(),
-            allowIpv6, logger, this::onNetherNetClosed);
+            allowIpv6, logger, disconnectListener);
     }
 
     /**
@@ -1123,12 +1127,7 @@ public abstract class SessionManagerCore {
      * @return The current MC token
      */
     public String getMCTokenHeader() {
-        try {
-            return getAuthManager().getMinecraftSession().getUpToDate().getAuthorizationHeader();
-        } catch (Exception e) {
-            logger.error("Failed to get MC token header", e);
-            return null;
-        }
+        return minecraftCredential().getAuthorizationHeader();
     }
 
     /**

@@ -80,6 +80,10 @@ Note: This also requires a MongoDB instance to be running
    ![Manager settings](https://github.com/user-attachments/assets/11f85c70-9b50-4039-bddb-961833b7d11e)
 </details>
 
+## Webhook notifications
+
+Notifications are off by default. Slack incoming webhooks and Discord webhook URLs ending in `/slack` use the same templates. Keep the webhook URL private. The default sign-in template forwards a short-lived Microsoft device code that can link the running Broadcaster to an account. Use a private channel visible only to trusted operators, or omit the code placeholder (the second `%s`) to keep the code in the local console. Keep console logs with sign-in instructions private as well.
+
 ## Custom Image
 ![Custom image](https://github.com/user-attachments/assets/b00832fd-8fa6-4c7a-b764-342bcf6fc037)
 
@@ -100,3 +104,11 @@ For the extension version prefix with `/mcxboxbroadcast`
 | `accounts list` | Lists the accounts that are currently in use and their friend count |
 | `accounts add <sub-session-id>` | Adds an account to the list of accounts to use |
 | `accounts remove <sub-session-id>` | Removes an account from the list of accounts to use |
+
+## Custom NetherNet relays
+
+If your `SessionManagerCore` subclass overrode `setupNetherNet()`, move relay construction to
+`newRelay(long, String, BiConsumer<HttpRelaySignaling, Throwable>)` and recompile it. Return a fresh,
+unconnected relay and pass the supplied disconnect listener to its constructor. The session manager
+connects the relay, waits for TURN readiness, and coordinates publication, repair, and shutdown.
+Direct callers can still use the six-argument `HttpRelaySignaling` constructor.

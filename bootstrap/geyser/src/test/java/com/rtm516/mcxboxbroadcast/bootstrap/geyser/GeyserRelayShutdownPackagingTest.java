@@ -1,14 +1,15 @@
 package com.rtm516.mcxboxbroadcast.bootstrap.geyser;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -23,16 +24,18 @@ class GeyserRelayShutdownPackagingTest {
     private static final String RELAY_CLASS = CORE_PACKAGE + "nethernet.HttpRelaySignaling";
     private static final String SIGNALING_PACKAGE = "org.cloudburstmc.netty.channel.nethernet.signaling.";
 
-    @Test
-    void idleSessionShutsDownWithoutLoadingJoinOrLoginClasses() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void idleSessionShutsDownWithoutLoadingJoinOrLoginClasses(boolean legacyConstructor) throws Exception {
         URL jar = Path.of(System.getProperty("mcxboxbroadcast.extensionJar")).toUri().toURL();
         var shuttingDown = new AtomicBoolean();
-        List<String> lateLookups = new ArrayList<>();
+        var lateLookups = new ConcurrentLinkedQueue<String>();
 
         try (var extension = new URLClassLoader(new URL[]{jar}, ClassLoader.getPlatformClassLoader()) {
             @Override
             protected Class<?> findClass(String name) throws ClassNotFoundException {
                 if (shuttingDown.get() && (name.equals(RELAY_CLASS + "$PendingOffer")
+                    || name.equals(RELAY_CLASS + "$OfferKey")
                     || name.equals(CORE_PACKAGE + "SessionManager$PendingLogin")
                     || name.equals(SIGNALING_PACKAGE + "NetherNetHTTPClientSignaling"))) {
                     lateLookups.add(name);
@@ -47,9 +50,12 @@ class GeyserRelayShutdownPackagingTest {
                 (proxy, method, args) -> method.getReturnType() == loggerType ? proxy : null);
             BiConsumer<Object, Throwable> disconnected = (relay, cause) -> fail("Intentional shutdown must not request recovery");
             Class<?> relayType = extension.loadClass(RELAY_CLASS);
-            Object relay = relayType.getConstructor(long.class, String.class, InetSocketAddress.class, historyType,
-                    boolean.class, loggerType, BiConsumer.class)
-                .newInstance(1L, "test", InetSocketAddress.createUnresolved("localhost", 19132), null, false, logger, disconnected);
+            var target = InetSocketAddress.createUnresolved("localhost", 19132);
+            Object relay = legacyConstructor
+                ? relayType.getConstructor(long.class, String.class, InetSocketAddress.class, historyType, boolean.class, loggerType)
+                    .newInstance(1L, "test", target, null, false, logger)
+                : relayType.getConstructor(long.class, String.class, InetSocketAddress.class, historyType, boolean.class, loggerType, BiConsumer.class)
+                    .newInstance(1L, "test", target, null, false, logger, disconnected);
 
             Class<?> managerType = extension.loadClass(CORE_PACKAGE + "SessionManager");
             Class<?> storageType = extension.loadClass(CORE_PACKAGE + "storage.StorageManager");
@@ -75,8 +81,9 @@ class GeyserRelayShutdownPackagingTest {
                 shuttingDown.set(true);
                 shutdown.invoke(manager);
                 shutdown.invoke(manager);
-                assertEquals(List.of(), lateLookups);
                 assertTrue((boolean) isShuttingDown.invoke(eventLoop));
+                assertTrue(eventLoop.awaitTermination(8, TimeUnit.SECONDS));
+                assertEquals(List.of(), List.copyOf(lateLookups));
                 assertTrue(scheduledWorker.isShutdown());
                 assertTrue(loginWorker.isShutdown());
             } finally {

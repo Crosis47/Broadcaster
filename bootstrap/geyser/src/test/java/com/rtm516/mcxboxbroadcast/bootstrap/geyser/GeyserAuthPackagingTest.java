@@ -1,7 +1,16 @@
 package com.rtm516.mcxboxbroadcast.bootstrap.geyser;
 
+import com.rtm516.mcxboxbroadcast.core.Constants;
+import net.raphimc.minecraftauth.MinecraftAuth;
+import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
+import net.raphimc.minecraftauth.msa.model.MsaToken;
+import net.raphimc.minecraftauth.playfab.model.PlayFabEntityToken;
+import net.raphimc.minecraftauth.playfab.model.PlayFabToken;
+import net.raphimc.minecraftauth.xbl.model.XblUserProfile;
+import net.raphimc.minecraftauth.xbl.model.XblXstsToken;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -11,8 +20,10 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GeyserAuthPackagingTest {
@@ -64,5 +75,56 @@ class GeyserAuthPackagingTest {
         }
 
         assertEquals(List.of(), missingClasses);
+    }
+
+    @Test
+    void packagedAuthPublishesAReadyManagerFromCachedCredentials() throws Exception {
+        long expires = Long.MAX_VALUE;
+        var cached = BedrockAuthManager.create(MinecraftAuth.createHttpClient(), Constants.BEDROCK_CODEC.getMinecraftVersion())
+                .login(new MsaToken(expires, "access", "refresh"));
+        cached.getXboxLiveXstsToken().set(new XblXstsToken(expires, "xsts", "hash"));
+        cached.getPlayFabToken().set(new PlayFabToken(
+                new PlayFabEntityToken(expires, "entity", "entity-id", "type"), "playfab-id", "ticket"));
+        cached.getXboxUserProfile().set(new XblUserProfile("123", Map.of("Gamertag", "Packaged Fixture")));
+        var data = new AtomicReference<>(BedrockAuthManager.toJson(cached).toString());
+
+        URL jar = Path.of(System.getProperty("mcxboxbroadcast.extensionJar")).toUri().toURL();
+        try (var extension = new URLClassLoader(new URL[]{jar}, ClassLoader.getPlatformClassLoader())) {
+            String core = "com.rtm516.mcxboxbroadcast.core.";
+            var authType = extension.loadClass(core + "AuthManager");
+            var notificationsType = extension.loadClass(core + "notifications.NotificationManager");
+            var storageType = extension.loadClass(core + "storage.StorageManager");
+            var loggerType = extension.loadClass(core + "Logger");
+            Object logger = Proxy.newProxyInstance(extension, new Class<?>[]{loggerType}, (proxy, method, args) -> {
+                if (method.getName().equals("prefixed")) {
+                    return proxy;
+                }
+                throw new AssertionError("Unexpected auth diagnostic: " + args[0]);
+            });
+            Object storage = Proxy.newProxyInstance(extension, new Class<?>[]{storageType}, (proxy, method, args) -> {
+                if (!method.getName().equals("cache")) {
+                    throw new AssertionError("Unexpected storage call: " + method.getName());
+                }
+                if (args == null) {
+                    return data.get();
+                }
+                data.set((String) args[0]);
+                return null;
+            });
+
+            Object auth = authType.getConstructor(notificationsType, storageType, loggerType).newInstance(null, storage, logger);
+            var getManager = authType.getMethod("getManager");
+            Thread thread = Thread.currentThread();
+            ClassLoader previous = thread.getContextClassLoader();
+            // Cloudburst's vector service must resolve from the same JAR as the packaged codec.
+            thread.setContextClassLoader(extension);
+            try {
+                assertSame(getManager.invoke(auth), getManager.invoke(auth));
+                assertEquals("Packaged Fixture", authType.getMethod("getGamertag").invoke(auth));
+                assertEquals("ticket", authType.getMethod("getPlayfabSessionTicket").invoke(auth));
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+        }
     }
 }

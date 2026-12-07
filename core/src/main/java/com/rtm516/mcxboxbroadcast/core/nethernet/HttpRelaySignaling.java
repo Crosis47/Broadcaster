@@ -5,6 +5,7 @@ import com.rtm516.mcxboxbroadcast.core.Logger;
 import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.EventLoop;
 import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.http.websocketx.WebSocketHandshakeException;
 import io.netty.handler.timeout.IdleStateEvent;
@@ -23,14 +24,17 @@ import java.net.InetSocketAddress;
 import java.nio.channels.ClosedChannelException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.regex.Pattern;
 
 /**
  * Relays offers from Xbox signaling to the target server's HTTP signaling and sends back its answer
@@ -50,6 +54,12 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
      */
     private static final long GATHER_MAX_MS = 3000;
 
+    // Cloudburst allows 10 seconds per HTTP request, with a possible scheme fallback on the probe.
+    private static final long RELAY_TIMEOUT_SECONDS = 35;
+    private static final Pattern HTTP_FAILURE_SUMMARY = Pattern.compile(
+        "^HTTP [0-9]{3}(?: without an SDP answer)?|^could not reach the signaling endpoint: (?:connect timed out|no response within [0-9]+ s|TLS failed)");
+    private static final Pattern PROBE_STATUS = Pattern.compile("answered HTTP [0-9]{3} to the probe");
+
     /**
      * Connect error codes, mapped from the client's disconnect handling
      * The client shows these as InitialConnection-XX
@@ -64,10 +74,17 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
     private final boolean allowIpv6;
     private final Logger logger;
     private final BiConsumer<HttpRelaySignaling, Throwable> disconnectListener;
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private final EventLoop offerLoop = eventLoopGroup.next();
+    // Close and outbound side effects share this lock. Offer state belongs to the signaling event loop.
+    private final Object transportLock = new Object();
+    private volatile boolean closed;
 
-    private final Map<String, PendingOffer> pendingOffers = new ConcurrentHashMap<>();
-    private final Set<NetherNetHTTPClientSignaling> activeRelays = ConcurrentHashMap.newKeySet();
+    private final Map<OfferKey, PendingOffer> pendingOffers = new HashMap<>();
+    private final Set<NetherNetHTTPClientSignaling> activeRelays = new HashSet<>();
+
+    public HttpRelaySignaling(long localNetworkId, String xboxToken, InetSocketAddress target, StorageManager.PlayerHistoryStorage playerHistory, boolean allowIpv6, Logger logger) {
+        this(localNetworkId, xboxToken, target, playerHistory, allowIpv6, logger, (relay, cause) -> {});
+    }
 
     /**
      * @param localNetworkId The local Network ID to use
@@ -105,7 +122,7 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         if (cause instanceof IOException || cause instanceof DecoderException || cause instanceof WebSocketHandshakeException || !ctx.channel().isActive()) {
             transportFailed(ctx, cause);
-        } else if (!closed.get()) {
+        } else if (!closed) {
             logger.error("NetherNet signaling error", cause);
         }
     }
@@ -115,12 +132,14 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
         if (connecting != null) {
             connecting.completeExceptionally(cause);
         }
-        try {
-            if (closeTransport()) {
-                disconnectListener.accept(this, cause);
-            }
-        } finally {
+        // A handshake can fail before Cloudburst assigns its channel field.
+        boolean needsContextClose = channel != ctx.channel();
+        boolean firstClose = closeTransport();
+        if (needsContextClose) {
             ctx.close();
+        }
+        if (firstClose) {
+            disconnectListener.accept(this, cause);
         }
     }
 
@@ -138,48 +157,43 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
 
     @Override
     public boolean isActive() {
-        return !closed.get() && super.isActive();
+        return !closed && super.isActive();
     }
 
     @Override
     protected void dispatchSignalToPipeline(String sender, String rawMsg) {
-        if (closed.get()) {
-            return;
-        }
+        onOpenEventLoop(() -> handleSignal(sender, rawMsg));
+    }
+
+    private void handleSignal(String sender, String rawMsg) {
         NetherNetConstants.Signal signal = NetherNetConstants.parseSignal(rawMsg);
         if (signal == null) {
             return;
         }
 
+        OfferKey key = new OfferKey(sender, signal.connectionId());
+        PendingOffer previous = pendingOffers.get(key);
         switch (signal.type()) {
             case NetherNetConstants.RTC_NEGOTIATION_CONNECT_REQUEST -> {
-                logger.debug("Received offer from " + sender + ":\n" + signal.payload());
-
-                PendingOffer offer = new PendingOffer(sender, signal.connectionId(), signal.payload());
-                PendingOffer previous = pendingOffers.put(signal.connectionId(), offer);
                 if (previous != null) {
-                    previous.cancel();
+                    finishOffer(previous, null);
                 }
-                if (closed.get()) {
-                    pendingOffers.remove(signal.connectionId(), offer);
-                    offer.cancel();
-                }
+                logger.debug("Received offer for " + key);
+                pendingOffers.put(key, new PendingOffer(key, signal.payload()));
             }
             case NetherNetConstants.RTC_NEGOTIATION_CANDIDATE_ADD -> {
-                PendingOffer offer = pendingOffers.get(signal.connectionId());
-                if (offer == null) {
-                    logger.debug("Dropping candidate for " + signal.connectionId() + " as its offer has already been relayed");
-                    return;
+                if (previous == null || previous.http != null) {
+                    logger.debug("Dropping candidate for " + key + " outside the candidate gathering window");
+                } else {
+                    previous.addCandidate(signal.payload());
                 }
-
-                offer.addCandidate(signal.payload());
             }
             case NetherNetConstants.RTC_NEGOTIATION_CONNECT_ERROR -> {
-                PendingOffer offer = pendingOffers.remove(signal.connectionId());
-                if (offer != null) {
-                    offer.cancel();
+                if (previous != null) {
+                    finishOffer(previous, null);
                 }
-                logger.debug("Client " + sender + " reported connect error: " + signal.payload());
+                String code = signal.payload().matches("[0-9]{1,3}") ? " " + signal.payload() : "";
+                logger.debug("Client reported connect error" + code + " for " + key);
             }
             default -> logger.debug("Unhandled signal from " + sender + ": " + signal.type());
         }
@@ -191,72 +205,140 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
      * @param offer The pending offer
      */
     private void flush(PendingOffer offer) {
-        // Skip if the other timer already sent it or the offer was replaced
-        if (!pendingOffers.remove(offer.connectionId, offer)) {
-            return;
-        }
-        offer.cancel();
-        if (closed.get()) {
-            return;
-        }
-
-        logger.debug("Relaying offer from " + offer.sender + " with " + offer.candidates.size() + " trickled candidates to " + targetString());
-
-        // Use the connection ID as the network ID
-        NetherNetHTTPClientSignaling http = new NetherNetHTTPClientSignaling(Constants.HTTP_SIGNALING, offer.connectionId);
-        activeRelays.add(http);
-        if (closed.get()) {
-            closeRelay(http);
-            return;
-        }
-
-        // The answer is already a connect response
-        http.setSignalHandler(offer.connectionId, signal -> {
-            if (!closeRelay(http) || closed.get()) {
+        synchronized (transportLock) {
+            if (closed || pendingOffers.get(offer.key) != offer || offer.http != null) {
                 return;
             }
-
-            logger.debug("Relaying answer from " + targetString() + " to " + offer.sender);
+            offer.cancelGatherTimers();
+            logger.debug("Relaying offer for " + offer.key + " with " + offer.candidates.size() + " trickled candidates to " + targetString());
             try {
-                sendSignal(offer.sender, signal);
-            } catch (IllegalStateException e) {
-                if (!closed.get()) {
-                    logger.error("Failed to send answer to " + offer.sender, e);
-                }
+                // The target tracks pending joins by HTTP network ID. Keep the Xbox ID for the reply.
+                NetherNetHTTPClientSignaling http = newHttpRelay();
+                offer.http = http;
+                activeRelays.add(http);
+                http.setSignalHandler(offer.key.connectionId(),
+                    signal -> onOpenEventLoop(() -> finishOffer(offer, () -> sendAnswer(offer, signal))));
+                http.setFailureHandler(reason -> onOpenEventLoop(() -> failOffer(offer, ERROR_CONNECT_REQUEST, summarizeHttpFailure(reason))));
+                offer.deadline = offerLoop.schedule(() -> failOffer(offer,
+                    offer.probe == null ? ERROR_CONNECT_REQUEST : ERROR_SERVER_NOT_FOUND, "HTTP signaling timed out"),
+                    RELAY_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+                offer.probe = http.connect(target);
+                offer.probe.whenComplete((iceServers, error) -> onOpenEventLoop(() -> onProbeComplete(offer, error)));
+            } catch (RuntimeException e) {
+                failOffer(offer, ERROR_SERVER_NOT_FOUND, describeProbeFailure(e));
+            }
+        }
+    }
+
+    NetherNetHTTPClientSignaling newHttpRelay() {
+        return new NetherNetHTTPClientSignaling(Constants.HTTP_SIGNALING);
+    }
+
+    private void onProbeComplete(PendingOffer offer, Throwable error) {
+        synchronized (transportLock) {
+            if (closed || pendingOffers.get(offer.key) != offer) {
                 return;
             }
-
-            recordJoin(offer);
-        });
-        http.setFailureHandler(reason -> {
-            if (closeRelay(http) && !closed.get()) {
-                logger.error("Failed to relay offer from " + offer.sender + " to " + targetString() + ": " + reason);
-                sendRelayError(offer, ERROR_CONNECT_REQUEST);
-            }
-        });
-
-        http.connect(target).whenComplete((iceServers, error) -> {
+            offer.probe = null;
             if (error != null) {
-                if (closeRelay(http) && !closed.get()) {
-                    logger.warn(PingUtil.describeProbeFailure(target, error));
-                    sendRelayError(offer, ERROR_SERVER_NOT_FOUND);
-                }
+                failOffer(offer, ERROR_SERVER_NOT_FOUND, describeProbeFailure(error));
                 return;
             }
-
-            if (!closed.get()) {
+            try {
                 String sdp = offer.completeSdp();
-                http.sendDescription(offer.sender, allowIpv6 ? sdp : withoutIpv6Candidates(sdp));
+                offer.http.sendDescription(offer.key.sender(), allowIpv6 ? sdp : withoutIpv6Candidates(sdp));
+            } catch (RuntimeException e) {
+                failOffer(offer, ERROR_CONNECT_REQUEST, "Unable to submit the SDP offer (" + e.getClass().getSimpleName() + ")");
             }
+        }
+    }
+
+    private void onOpenEventLoop(Runnable task) {
+        if (closed) {
+            return;
+        }
+        if (offerLoop.inEventLoop()) {
+            if (!closed) {
+                task.run();
+            }
+        } else {
+            try {
+                offerLoop.execute(() -> {
+                    if (!closed) {
+                        task.run();
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                if (!closed) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private void finishOffer(PendingOffer offer, Runnable completion) {
+        if (!pendingOffers.remove(offer.key, offer)) {
+            return;
+        }
+        closeRelay(offer);
+        synchronized (transportLock) {
+            if (!closed && completion != null) {
+                completion.run();
+            }
+        }
+    }
+
+    private void closeRelay(PendingOffer offer) {
+        offer.cancelGatherTimers();
+        if (offer.deadline != null) {
+            offer.deadline.cancel(false);
+        }
+        if (offer.http != null && activeRelays.remove(offer.http)) {
+            offer.http.close();
+        }
+        if (offer.probe != null) {
+            offer.probe.cancel(false);
+        }
+    }
+
+    private static String summarizeHttpFailure(String reason) {
+        // Cloudburst's failure string can include the server's response body.
+        var summary = HTTP_FAILURE_SUMMARY.matcher(String.valueOf(reason));
+        return summary.find() ? summary.group() : "HTTP signaling did not return an answer";
+    }
+
+    private String describeProbeFailure(Throwable error) {
+        while (error instanceof CompletionException && error.getCause() != null) {
+            error = error.getCause();
+        }
+        var status = PROBE_STATUS.matcher(String.valueOf(error.getMessage()));
+        return PingUtil.describeProbeFailure(target, status.find() ? new IOException("Server " + status.group()) : error);
+    }
+
+    private void failOffer(PendingOffer offer, int errorCode, String reason) {
+        finishOffer(offer, () -> {
+            String message = "Failed to relay offer for " + offer.key + " to " + targetString() + ": " + reason;
+            if (errorCode == ERROR_SERVER_NOT_FOUND) {
+                logger.warn(message);
+            } else {
+                logger.error(message);
+            }
+            sendRelayError(offer, errorCode);
         });
     }
 
-    private boolean closeRelay(NetherNetHTTPClientSignaling relay) {
-        if (!activeRelays.remove(relay)) {
-            return false;
+    private void sendAnswer(PendingOffer offer, String signal) {
+        logger.debug("Relaying answer from " + targetString() + " for " + offer.key);
+        try {
+            sendSignal(offer.key.sender(), signal);
+        } catch (IllegalStateException e) {
+            logger.error("Failed to send answer for " + offer.key, e);
+            return;
         }
-        relay.close();
-        return true;
+        if (!closed) {
+            // Identity validation can fetch signing keys. Keep it off the signaling loop.
+            CompletableFuture.runAsync(() -> recordJoin(offer));
+        }
     }
 
     /**
@@ -279,9 +361,9 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
 
     private void sendRelayError(PendingOffer offer, int errorCode) {
         try {
-            sendSignal(offer.sender, NetherNetConstants.RTC_NEGOTIATION_CONNECT_ERROR + " " + offer.connectionId + " " + errorCode);
+            sendSignal(offer.key.sender(), NetherNetConstants.RTC_NEGOTIATION_CONNECT_ERROR + " " + offer.key.connectionId() + " " + errorCode);
         } catch (IllegalStateException e) {
-            logger.debug("Failed to send connect error to " + offer.sender + ": " + e.getMessage());
+            logger.debug("Failed to send connect error for " + offer.key + ": " + e.getMessage());
         }
     }
 
@@ -291,16 +373,23 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
      * @param offer The offer that was relayed
      */
     private void recordJoin(PendingOffer offer) {
+        if (closed) {
+            return;
+        }
         try {
             // Validates the token and that it belongs to this offer
             JwtClaims claims = IdentityUtils.validateSdp(offer.sdp);
             String xuid = claims.getStringClaimValue("xid");
             String gamertag = claims.getStringClaimValue("xname");
 
-            logger.info("Relayed bedrock client " + gamertag + " (" + xuid + ") to target server.");
-            playerHistory.lastSeen(xuid, Instant.now());
+            synchronized (transportLock) {
+                if (!closed) {
+                    playerHistory.lastSeen(xuid, Instant.now());
+                    logger.info("Relayed bedrock client " + gamertag + " (" + xuid + ") to target server.");
+                }
+            }
         } catch (Exception e) {
-            logger.debug("Unable to record last seen for " + offer.sender + ": " + e.getMessage());
+            logger.debug("Unable to record last seen for " + offer.key + ": " + e.getClass().getSimpleName());
         }
     }
 
@@ -310,17 +399,17 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
     }
 
     private boolean closeTransport() {
-        if (!closed.compareAndSet(false, true)) {
-            return false;
+        synchronized (transportLock) {
+            if (closed) {
+                return false;
+            }
+            closed = true;
         }
         try {
-            // A method reference resolves its target even when there are no joins to clean up.
-            for (PendingOffer offer : pendingOffers.values()) {
-                offer.cancel();
-            }
-            pendingOffers.clear();
-            for (NetherNetHTTPClientSignaling relay : activeRelays) {
-                closeRelay(relay);
+            if (offerLoop.inEventLoop()) {
+                cancelOffers();
+            } else {
+                offerLoop.execute(this::cancelOffers);
             }
         } finally {
             super.close();
@@ -328,25 +417,38 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
         return true;
     }
 
+    private void cancelOffers() {
+        // An idle Geyser extension can stop before its loader has resolved the offer or HTTP classes.
+        if (!pendingOffers.isEmpty()) {
+            for (PendingOffer offer : pendingOffers.values()) {
+                closeRelay(offer);
+            }
+            pendingOffers.clear();
+        }
+    }
+
     private String targetString() {
         return PingUtil.endpointAddress(target);
     }
 
+    private record OfferKey(String sender, String connectionId) {}
+
     private class PendingOffer {
-        private final String sender;
-        private final String connectionId;
+        private final OfferKey key;
         private final String sdp;
         private final List<String> candidates = new ArrayList<>();
 
         private final ScheduledFuture<?> maxTimer;
         private ScheduledFuture<?> quietTimer;
+        private ScheduledFuture<?> deadline;
+        private NetherNetHTTPClientSignaling http;
+        private CompletableFuture<?> probe;
 
-        private PendingOffer(String sender, String connectionId, String sdp) {
-            this.sender = sender;
-            this.connectionId = connectionId;
+        private PendingOffer(OfferKey key, String sdp) {
+            this.key = key;
             this.sdp = sdp;
 
-            this.maxTimer = eventLoopGroup.schedule(() -> flush(this), GATHER_MAX_MS, TimeUnit.MILLISECONDS);
+            this.maxTimer = offerLoop.schedule(() -> flush(this), GATHER_MAX_MS, TimeUnit.MILLISECONDS);
             restartQuietTimer();
         }
 
@@ -359,10 +461,10 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
             if (quietTimer != null) {
                 quietTimer.cancel(false);
             }
-            quietTimer = eventLoopGroup.schedule(() -> flush(this), GATHER_QUIET_MS, TimeUnit.MILLISECONDS);
+            quietTimer = offerLoop.schedule(() -> flush(this), GATHER_QUIET_MS, TimeUnit.MILLISECONDS);
         }
 
-        private void cancel() {
+        private void cancelGatherTimers() {
             maxTimer.cancel(false);
             ScheduledFuture<?> timer = quietTimer;
             if (timer != null) {

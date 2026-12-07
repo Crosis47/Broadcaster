@@ -9,6 +9,7 @@ import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
 import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.notifications.SlackNotificationManager;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
@@ -84,10 +85,18 @@ public class StandaloneMain {
     }
 
     private static void createSession() throws SessionCreationException, SessionUpdateException {
+        SessionManager manager = sessionManager;
         var target = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
-        sessionManager.logger().info("Using NetherNet HTTP(S) signaling at " + PingUtil.endpointAddress(target));
-        sessionManager.restartCallback(StandaloneMain::restart);
-        boolean initialized = sessionManager.init(sessionInfo, config.friendSync());
+        manager.logger().info("Using NetherNet HTTP(S) signaling at " + PingUtil.endpointAddress(target));
+        manager.restartCallback(StandaloneMain::restart);
+        boolean initialized;
+        try {
+            initialized = manager.init(sessionInfo, config.friendSync());
+        } catch (AuthenticationException e) {
+            manager.logger().error(e.getMessage());
+            manager.shutdown();
+            return;
+        }
 
         // If the session failed to initialize, don't start the update loop
         // We assume an error has already been logged
