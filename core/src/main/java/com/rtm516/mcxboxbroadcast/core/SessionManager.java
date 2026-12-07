@@ -455,7 +455,7 @@ public class SessionManager extends SessionManagerCore {
      * Remove friends that haven't joined in a while from all accounts
      * Joins are only seen by the primary session, so it handles expiry for the sub-sessions too
      */
-    private void expireFriends() {
+    void expireFriends() {
         // Wait until every sub-session has logged in, otherwise we can't tell which friends are our own accounts
         List<SessionManagerCore> accounts = new ArrayList<>();
         accounts.add(this);
@@ -612,24 +612,12 @@ public class SessionManager extends SessionManagerCore {
             JsonObject constants = member == null ? null : XboxResponse.object(member.get("constants"));
             JsonObject system = constants == null ? null : XboxResponse.object(constants.get("system"));
             String xuid = system == null ? null : XboxResponse.string(system.get("xuid"));
-            if (!isXuid(xuid)) {
+            if (!XboxResponse.isXuid(xuid)) {
                 throw new SessionUpdateException("Xbox session response contained an invalid member");
             }
             xuids.add(xuid);
         }
         return new Roster(xuids, members.size());
-    }
-
-    private static boolean isXuid(String xuid) {
-        if (xuid == null || !xuid.matches("[1-9][0-9]{0,19}")) {
-            return false;
-        }
-        try {
-            Long.parseUnsignedLong(xuid);
-            return true;
-        } catch (NumberFormatException e) {
-            return false;
-        }
     }
 
     @Override

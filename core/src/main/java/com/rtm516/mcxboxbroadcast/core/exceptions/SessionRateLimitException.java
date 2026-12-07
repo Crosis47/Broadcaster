@@ -22,7 +22,7 @@ public final class SessionRateLimitException extends SessionUpdateException {
         return retryAfter;
     }
 
-    static Duration parseRetryAfter(String value, Instant now) {
+    public static Duration parseRetryAfter(String value, Instant now) {
         if (value == null || value.isBlank()) {
             return Duration.ZERO;
         }

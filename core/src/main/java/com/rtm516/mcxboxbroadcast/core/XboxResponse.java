@@ -34,6 +34,18 @@ final class XboxResponse {
         return value != null && value.isJsonObject() ? value.getAsJsonObject() : null;
     }
 
+    static boolean isXuid(String xuid) {
+        if (xuid == null || !xuid.matches("[1-9][0-9]{0,19}")) {
+            return false;
+        }
+        try {
+            Long.parseUnsignedLong(xuid);
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
     static long unsignedInt(JsonElement value) {
         if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
             return -1;

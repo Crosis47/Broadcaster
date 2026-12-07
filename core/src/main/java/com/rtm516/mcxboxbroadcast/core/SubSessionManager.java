@@ -2,6 +2,7 @@ package com.rtm516.mcxboxbroadcast.core;
 
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
+import com.rtm516.mcxboxbroadcast.core.exceptions.XboxFriendsException;
 import com.rtm516.mcxboxbroadcast.core.models.session.JoinSessionRequest;
 import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
@@ -47,16 +48,16 @@ public class SubSessionManager extends SessionManagerCore {
     }
 
     @Override
-    protected boolean handleFriendship() {
+    protected boolean handleFriendship() throws SessionCreationException {
         // TODO Some form of force flag just in case the master friends list is full
 
-        // Add the main account
-        boolean subAdd = friendManager().addIfRequired(parent.getXuid(), parent.getGamertag());
-
-        // Get the main account to add us
-        boolean mainAdd = parent.friendManager().addIfRequired(getXuid(), getGamertag(), this);
-
-        return subAdd || mainAdd;
+        try {
+            boolean subAdd = friendManager().addIfRequired(parent.getXuid(), parent.getGamertag());
+            boolean mainAdd = parent.friendManager().addIfRequired(getXuid(), getGamertag(), this);
+            return subAdd || mainAdd;
+        } catch (XboxFriendsException e) {
+            throw new SessionCreationException("Could not check the parent and child Xbox friendship", e);
+        }
     }
 
     @Override

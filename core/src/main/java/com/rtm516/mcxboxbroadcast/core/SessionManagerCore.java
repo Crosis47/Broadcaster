@@ -275,7 +275,7 @@ public abstract class SessionManagerCore {
      *
      * @return True if the friendship is being handled, false otherwise
      */
-    protected abstract boolean handleFriendship();
+    protected abstract boolean handleFriendship() throws SessionCreationException;
 
     /**
      * Setup a new session and its prerequisites
@@ -537,11 +537,9 @@ public abstract class SessionManagerCore {
     }
 
     void onRtaFriendChanged(RtaWebsocketClient websocket) {
-        scheduleAccountJob(() -> {
-            if (websocket == rtaWebsocket && !stopped) {
-                friendManager().acceptPendingFriendRequests();
-            }
-        }, Duration.ZERO);
+        if (websocket == rtaWebsocket && !stopped) {
+            friendManager().acceptPendingFriendRequests();
+        }
     }
 
     final synchronized void requestMembershipUpdate() {
@@ -587,6 +585,13 @@ public abstract class SessionManagerCore {
 
     final ScheduledFuture<?> scheduleAccountJob(Runnable task, Duration delay) {
         return scheduleAccountJob(task, delayNanos(delay), 0);
+    }
+
+    final void cancelPendingAccountJob(ScheduledFuture<?> future) {
+        synchronized (accountJobs) {
+            future.cancel(false);
+            accountJobs.removeIf(job -> job.future == future);
+        }
     }
 
     final void scheduleAccountPoll(Runnable task, long initialSeconds, long intervalSeconds) {

@@ -4,9 +4,12 @@ import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
+import java.net.BindException;
 import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.SocketException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.CancellationException;
@@ -23,26 +26,46 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class PingUtilTest {
     @Test
     void usesCustomTcpSignalingPortWithSeparateUdpListener() throws Exception {
-        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/v1/join", exchange -> {
-            try (exchange) {
-                byte[] response = "{\"name\":\"TCP status\",\"players\":4,\"maxPlayers\":12}"
-                    .getBytes(StandardCharsets.UTF_8);
-                exchange.sendResponseHeaders(200, response.length);
-                exchange.getResponseBody().write(response);
-            }
-        });
-        server.start();
-        try (var reserved = new DatagramSocket(server.getAddress());
+        try (var signaling = reserveSignalingPort();
              var bedrock = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
+            HttpServer server = signaling.server();
+            server.createContext("/v1/join", exchange -> {
+                try (exchange) {
+                    byte[] response = "{\"name\":\"TCP status\",\"players\":4,\"maxPlayers\":12}"
+                        .getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, response.length);
+                    exchange.getResponseBody().write(response);
+                }
+            });
+            server.start();
             int port = ConfigLoader.resolveRemotePort(Integer.toString(server.getAddress().getPort()), bedrock::getLocalPort);
             assertNotEquals(bedrock.getLocalPort(), port);
             var target = PingUtil.signalingAddress("127.0.0.1", port);
             var pong = PingUtil.ping(target, 10, TimeUnit.SECONDS).get();
             assertEquals(4, pong.playerCount());
             assertEquals(12, pong.maxPlayerCount());
-        } finally {
+        }
+    }
+
+    private static SignalingPort reserveSignalingPort() throws IOException {
+        for (int attempts = 10; ; attempts--) {
+            HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            try {
+                // A port selected by the TCP allocator may already be in use by UDP.
+                return new SignalingPort(server, new DatagramSocket(server.getAddress()));
+            } catch (SocketException e) {
+                server.stop(0);
+                if (!(e instanceof BindException) || attempts == 1) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private record SignalingPort(HttpServer server, DatagramSocket udpReservation) implements AutoCloseable {
+        @Override public void close() {
             server.stop(0);
+            udpReservation.close();
         }
     }
 

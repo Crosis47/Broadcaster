@@ -1397,7 +1397,7 @@ class SessionLifecycleTest {
         }
     }
 
-    private record SentRequest(String method, String path, String body) {
+    record SentRequest(String method, String path, String body) {
         String handleTarget() {
             return JsonParser.parseString(body).getAsJsonObject().getAsJsonObject("sessionRef").get("name").getAsString();
         }
@@ -1408,7 +1408,7 @@ class SessionLifecycleTest {
         }
     }
 
-    private static final class XboxScript {
+    static final class XboxScript {
         final ArrayDeque<XboxReply> replies = new ArrayDeque<>();
         final List<SentRequest> requests = new ArrayList<>();
         Runnable onNextSend = () -> {};
@@ -1606,7 +1606,7 @@ class SessionLifecycleTest {
         @Override void retire() { open = false; retired = true; }
     }
 
-    private static final class TestClock extends ScheduledThreadPoolExecutor {
+    static final class TestClock extends ScheduledThreadPoolExecutor {
         final PriorityQueue<TestTask> tasks = new PriorityQueue<>(Comparator.comparingLong((TestTask task) -> task.deadline)
             .thenComparingLong(task -> task.sequence));
         long now;
@@ -1649,7 +1649,7 @@ class SessionLifecycleTest {
 
         void elapseDuringTask(Duration duration) { now += duration.toNanos(); }
 
-        private final class TestTask extends FutureTask<Void> implements ScheduledFuture<Void> {
+        final class TestTask extends FutureTask<Void> implements ScheduledFuture<Void> {
             final Runnable command;
             final long deadline;
             final long sequence;
@@ -1677,7 +1677,7 @@ class SessionLifecycleTest {
         @Override public HttpClient.Version version() { return HttpClient.Version.HTTP_1_1; }
     }
 
-    private static final class TestLogger implements Logger {
+    static final class TestLogger implements Logger {
         final List<Throwable> errors = new ArrayList<>();
         final List<String> messages = new ArrayList<>();
         @Override public void info(String message) { messages.add(message); }
