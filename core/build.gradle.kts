@@ -21,6 +21,14 @@ dependencies {
     implementation(libs.configurate.yaml)
 }
 
+testing {
+    suites {
+        val test by getting(JvmTestSuite::class) {
+            useJUnitJupiter(libs.versions.junit.jupiter.get())
+        }
+    }
+}
+
 sourceSets {
     main {
         blossom {
