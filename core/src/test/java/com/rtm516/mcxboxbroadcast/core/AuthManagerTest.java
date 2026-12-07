@@ -116,6 +116,11 @@ class AuthManagerTest {
         ready.getXblDeviceToken().set(new XblDeviceToken(FUTURE, "updated again", "device-id"));
         assertEquals(1, calls.get());
         assertEquals(5, storage.writes());
+
+        auth.close();
+        ready.getXblDeviceToken().set(new XblDeviceToken(FUTURE, "after close", "device-id"));
+        assertEquals(1, calls.get());
+        assertEquals(5, storage.writes());
     }
 
     @Test
@@ -180,6 +185,35 @@ class AuthManagerTest {
             if (duplicateThread != null) {
                 duplicateThread.interrupt();
             }
+        }
+    }
+
+    @Test
+    void closingDuringAuthenticationFencesLateCacheWrites() throws Exception {
+        CountDownLatch fetchingProfile = new CountDownLatch(1);
+        CountDownLatch releaseProfile = new CountDownLatch(1);
+        client.profileRequest = () -> {
+            fetchingProfile.countDown();
+            await(releaseProfile);
+            return PROFILE;
+        };
+        AuthManager auth = auth(null);
+        var login = new FutureTask<>(() -> assertThrows(AuthenticationCancelledException.class, auth::getManager));
+        Thread owner = start(login);
+        try {
+            assertTrue(fetchingProfile.await(3, TimeUnit.SECONDS));
+            auth.close();
+            storage.cache("replacement credential");
+            releaseProfile.countDown();
+
+            assertNotNull(login.get(3, TimeUnit.SECONDS));
+            assertNull(auth.getCachedManager());
+            assertThrows(AuthenticationCancelledException.class, auth::getManager);
+            assertEquals("replacement credential", storage.cache());
+            assertEquals(1, storage.writes());
+        } finally {
+            releaseProfile.countDown();
+            owner.interrupt();
         }
     }
 

@@ -31,10 +31,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -66,7 +68,7 @@ public abstract class SessionManagerCore {
     private final GalleryManager galleryManager;
 
     private volatile RtaWebsocketClient rtaWebsocket;
-    protected ExpandedSessionInfo sessionInfo;
+    protected volatile ExpandedSessionInfo sessionInfo;
     private volatile String lastSessionResponse = "{}";
 
     protected volatile boolean initialized;
@@ -81,8 +83,8 @@ public abstract class SessionManagerCore {
     // enqueue work without taking it. Shutdown can cancel the worker before waiting for the monitor.
     private volatile ScheduledFuture<?> lifecycleTask;
     private ScheduledFuture<?> showcaseTask;
-    private ScheduledFuture<?> presenceTask;
     private ScheduledFuture<?> membershipTask;
+    private final Set<AccountJob> accountJobs = new HashSet<>();
     private final AtomicBoolean membershipNoticeQueued = new AtomicBoolean();
     private boolean membershipPending;
     private volatile boolean stopped;
@@ -230,9 +232,7 @@ public abstract class SessionManagerCore {
         logger.info("Creating Xbox LIVE session...");
 
         synchronized (this) {
-            if (stopped) {
-                return;
-            }
+            ensureRunning();
             if (initialized) {
                 throw new SessionCreationException("Already initialized!");
             }
@@ -249,7 +249,7 @@ public abstract class SessionManagerCore {
 
             logger.info("Creation of Xbox LIVE session was successful!");
             startLifecycle();
-            authManager.setOnDeviceTokenRefreshCallback(() -> executeSessionTask(this::refreshSession));
+            authManager.setOnDeviceTokenRefreshCallback(() -> scheduleAccountJob(this::refreshSession, Duration.ZERO));
         }
     }
 
@@ -321,24 +321,20 @@ public abstract class SessionManagerCore {
         }
     }
 
-    private synchronized void scheduleShowcase() {
+    final synchronized void scheduleShowcase() {
         if (stopped || (showcaseTask != null && !showcaseTask.isDone())) {
             return;
         }
-        try {
-            showcaseTask = scheduledThread().schedule(() -> {
-                try {
-                    File screenshot = storageManager.screenshot();
-                    if (screenshot.isFile() && galleryManager().setShowcase(screenshot)) {
-                        logger.info("Showcase image confirmed by the gallery");
-                    }
-                } catch (RuntimeException e) {
-                    logger.warn("Could not sync the optional showcase image");
+        showcaseTask = scheduleAccountJob(() -> {
+            try {
+                File screenshot = storageManager.screenshot();
+                if (screenshot.isFile() && galleryManager().setShowcase(screenshot)) {
+                    logger.info("Showcase image confirmed by the gallery");
                 }
-            }, 0, TimeUnit.NANOSECONDS);
-        } catch (RejectedExecutionException ignored) {
-            // The session is shutting down.
-        }
+            } catch (RuntimeException e) {
+                logger.warn("Could not sync the optional showcase image");
+            }
+        }, Duration.ZERO);
     }
 
     /**
@@ -541,11 +537,11 @@ public abstract class SessionManagerCore {
     }
 
     void onRtaFriendChanged(RtaWebsocketClient websocket) {
-        executeSessionTask(() -> {
+        scheduleAccountJob(() -> {
             if (websocket == rtaWebsocket && !stopped) {
                 friendManager().acceptPendingFriendRequests();
             }
-        });
+        }, Duration.ZERO);
     }
 
     final synchronized void requestMembershipUpdate() {
@@ -589,6 +585,58 @@ public abstract class SessionManagerCore {
         return null;
     }
 
+    final ScheduledFuture<?> scheduleAccountJob(Runnable task, Duration delay) {
+        return scheduleAccountJob(task, delayNanos(delay), 0);
+    }
+
+    final void scheduleAccountPoll(Runnable task, long initialSeconds, long intervalSeconds) {
+        scheduleAccountJob(task, TimeUnit.SECONDS.toNanos(initialSeconds), TimeUnit.SECONDS.toNanos(intervalSeconds));
+    }
+
+    private ScheduledFuture<?> scheduleAccountJob(Runnable task, long delay, long interval) {
+        synchronized (accountJobs) {
+            if (stopped) {
+                return null;
+            }
+            AccountJob job = new AccountJob(task, interval > 0);
+            try {
+                job.future = job.periodic
+                    ? scheduledThread().scheduleWithFixedDelay(job, delay, interval, TimeUnit.NANOSECONDS)
+                    : scheduledThread().schedule(job, delay, TimeUnit.NANOSECONDS);
+                accountJobs.add(job);
+                return job.future;
+            } catch (RejectedExecutionException ignored) {
+                return null;
+            }
+        }
+    }
+
+    private final class AccountJob implements Runnable {
+        private final Runnable task;
+        private final boolean periodic;
+        private ScheduledFuture<?> future;
+
+        private AccountJob(Runnable task, boolean periodic) {
+            this.task = task;
+            this.periodic = periodic;
+        }
+
+        @Override
+        public void run() {
+            try {
+                if (!stopped) {
+                    task.run();
+                }
+            } finally {
+                if (!periodic) {
+                    synchronized (accountJobs) {
+                        accountJobs.remove(this);
+                    }
+                }
+            }
+        }
+    }
+
     private void executeSessionTask(Runnable task) {
         if (stopped) {
             return;
@@ -600,7 +648,7 @@ public abstract class SessionManagerCore {
         }
     }
 
-    private synchronized void refreshSession() {
+    protected synchronized void refreshSession() {
         if (!initialized || stopped) {
             return;
         }
@@ -944,6 +992,10 @@ public abstract class SessionManagerCore {
         return stopped;
     }
 
+    final boolean isInitialized() {
+        return initialized && !stopped;
+    }
+
     /**
      * Open and subscribe a new RTA WebSocket before using its connection ID in a session write.
      */
@@ -1085,24 +1137,16 @@ public abstract class SessionManagerCore {
      * Stop the current session and close the websocket
      */
     public void shutdown() {
-        stopped = true;
+        cancelAccountWork();
         ScheduledFuture<?> task = lifecycleTask;
         if (task != null) {
             task.cancel(true);
         }
         synchronized (this) {
             initialized = false;
-            authManager.setOnDeviceTokenRefreshCallback(null);
-            if (showcaseTask != null) {
-                showcaseTask.cancel(true);
-            }
             if (membershipTask != null) {
                 membershipTask.cancel(false);
                 membershipTask = null;
-            }
-            if (presenceTask != null) {
-                presenceTask.cancel(false);
-                presenceTask = null;
             }
             if (lifecycleTask != null) {
                 lifecycleTask.cancel(false);
@@ -1115,6 +1159,17 @@ public abstract class SessionManagerCore {
                 shutdownNetherNet();
             }
         }
+    }
+
+    final void cancelAccountWork() {
+        synchronized (accountJobs) {
+            stopped = true;
+            for (AccountJob job : accountJobs) {
+                job.future.cancel(true);
+            }
+            accountJobs.clear();
+        }
+        authManager.close();
     }
 
     private void shutdownNetherNet() {
@@ -1142,6 +1197,7 @@ public abstract class SessionManagerCore {
                 .header("x-xbl-contract-version", "3")
                 .POST(HttpRequest.BodyPublishers.ofString("{\"state\": \"active\"}"))
                 .build();
+            ensureRunning();
             HttpResponse<Void> response = sendXboxRequest(request, HttpResponse.BodyHandlers.discarding());
 
             if (response.statusCode() != 200) {
@@ -1158,12 +1214,14 @@ public abstract class SessionManagerCore {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return;
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | SessionUpdateException | RuntimeException e) {
+            if (stopped) {
+                return;
+            }
             logger.error("Failed to update presence (" + e.getClass().getSimpleName() + ")");
         }
 
-        presenceTask = scheduleSessionTask(this::updatePresence, Duration.ofSeconds(heartbeatAfter));
-        if (presenceTask != null) {
+        if (scheduleAccountJob(this::updatePresence, Duration.ofSeconds(heartbeatAfter)) != null) {
             logger.debug((updated ? "Presence updated, next heartbeat in " : "Retrying presence update in ")
                 + heartbeatAfter + " seconds");
         }

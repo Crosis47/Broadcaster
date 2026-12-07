@@ -19,6 +19,7 @@ public class SubSessionManager extends SessionManagerCore {
     private ExpandedSessionInfo.Publication joinedPublication;
     private ExpandedSessionInfo.Publication writtenMembership;
     private ScheduledFuture<?> rejoinTask;
+    private boolean refreshShowcase;
 
     /**
      * Create a new session manager for a sub-session
@@ -53,7 +54,7 @@ public class SubSessionManager extends SessionManagerCore {
         boolean subAdd = friendManager().addIfRequired(parent.getXuid(), parent.getGamertag());
 
         // Get the main account to add us
-        boolean mainAdd = parent.friendManager().addIfRequired(getXuid(), getGamertag());
+        boolean mainAdd = parent.friendManager().addIfRequired(getXuid(), getGamertag(), this);
 
         return subAdd || mainAdd;
     }
@@ -84,33 +85,39 @@ public class SubSessionManager extends SessionManagerCore {
     }
 
     synchronized void queueParentRejoin() {
-        if (initialized && rejoinTask == null && !Objects.equals(parent.publication(), joinedPublication)) {
-            rejoinTask = scheduleSessionTask(this::rejoinParent, Duration.ZERO);
+        if (isInitialized() && rejoinTask == null && !Objects.equals(parent.publication(), joinedPublication)) {
+            rejoinTask = scheduleAccountJob(this::rejoinParent, Duration.ZERO);
         }
     }
 
     private synchronized void rejoinParent() {
         rejoinTask = null;
-        if (!initialized || Objects.equals(parent.publication(), joinedPublication)) {
+        if (!isInitialized() || Objects.equals(parent.publication(), joinedPublication)) {
             return;
         }
         try {
             publishSession();
+            if (refreshShowcase) {
+                scheduleShowcase();
+                refreshShowcase = false;
+            }
             queueParentRejoin();
         } catch (SessionCreationException | SessionUpdateException e) {
-            logger.warn("Xbox sub-session rejoin pending: " + e.getMessage());
-            rejoinTask = scheduleSessionTask(this::rejoinParent, sessionRetryDelay(e));
+            if (!isStopped()) {
+                logger.warn("Xbox sub-session rejoin pending: " + e.getMessage());
+                rejoinTask = scheduleAccountJob(this::rejoinParent, sessionRetryDelay(e));
+            }
         }
     }
 
     @Override
-    public void shutdown() {
-        super.shutdown();
-        synchronized (this) {
-            if (rejoinTask != null) {
-                rejoinTask.cancel(false);
-                rejoinTask = null;
-            }
+    protected synchronized void refreshSession() {
+        if (!isInitialized()) {
+            return;
         }
+        joinedPublication = null;
+        writtenMembership = null;
+        refreshShowcase = true;
+        queueParentRejoin();
     }
 }

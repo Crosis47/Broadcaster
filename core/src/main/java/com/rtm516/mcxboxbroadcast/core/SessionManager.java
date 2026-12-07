@@ -7,6 +7,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.Strictness;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationCancelledException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
@@ -36,14 +37,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
@@ -51,6 +52,8 @@ import java.util.function.Predicate;
  * Simple manager to authenticate and create sessions on Xbox
  */
 public class SessionManager extends SessionManagerCore {
+    private static final int MAX_CONCURRENT_LOGINS = 2;
+    private static final long INITIAL_LOGIN_RETRY_SECONDS = 30;
     private static final SecureRandom NONCE_RANDOM = new SecureRandom();
     private static final Gson SAVED_SESSIONS_GSON = new GsonBuilder()
             .disableHtmlEscaping()
@@ -59,8 +62,10 @@ public class SessionManager extends SessionManagerCore {
 
     private final ScheduledExecutorService scheduledThreadPool;
     private final ExecutorService loginExecutor;
-    private final Map<String, SubSessionManager> subSessionManagers;
-    private final Map<String, PendingLogin> pendingSubSessions;
+    // All reservations and saved ID transactions use this lock. Child connection teardown runs outside it.
+    private final Object accountsLock = new Object();
+    private final Map<String, SubSessionAccount> subSessions = new HashMap<>();
+    private boolean accountsStopping;
 
     private CoreConfig.FriendSyncConfig friendSyncConfig;
     private Runnable restartCallback;
@@ -85,15 +90,22 @@ public class SessionManager extends SessionManagerCore {
      * @param logger The logger to use for outputting messages
      */
     public SessionManager(StorageManager storageManager, NotificationManager notificationManager, Logger logger) {
+        this(storageManager, notificationManager, logger, newScheduler(),
+            Executors.newFixedThreadPool(MAX_CONCURRENT_LOGINS, new NamedThreadFactory("MCXboxBroadcast Login")));
+    }
+
+    SessionManager(StorageManager storageManager, NotificationManager notificationManager, Logger logger,
+                   ScheduledExecutorService scheduler, ExecutorService loginExecutor) {
         super(storageManager, notificationManager, logger.prefixed("Primary Session"));
+        this.scheduledThreadPool = scheduler;
+        this.loginExecutor = loginExecutor;
+        this.nonces = new HashMap<>();
+    }
+
+    private static ScheduledExecutorService newScheduler() {
         ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(5, new NamedThreadFactory("MCXboxBroadcast Thread"));
         scheduler.setRemoveOnCancelPolicy(true);
-        this.scheduledThreadPool = scheduler;
-        // Logins block so we have a separate executor for them
-        this.loginExecutor = Executors.newCachedThreadPool(new NamedThreadFactory("MCXboxBroadcast Login"));
-        this.subSessionManagers = new ConcurrentHashMap<>();
-        this.pendingSubSessions = new ConcurrentHashMap<>();
-        this.nonces = new HashMap<>();
+        return scheduler;
     }
 
     @Override
@@ -134,157 +146,224 @@ public class SessionManager extends SessionManagerCore {
         super.init();
 
         // If we failed to initialize, don't continue with the rest of the setup
-        if (!initialized || isStopped()) {
+        if (!isInitialized()) {
             return false;
         }
 
         // Set up the auto friend sync
-        this.friendSyncConfig = friendSyncConfig;
-        friendManager().init(this.friendSyncConfig);
-
-        // Create the sub-sessions in parallel
-        try {
-            for (String subSession : savedSubSessions()) {
-                startSubSession(subSession, false);
-            }
-        } catch (IOException e) {
-            coreLogger.error("Failed to load sub-session list", e);
-        }
+        friendManager().init(friendSyncConfig);
+        loadSubSessions(friendSyncConfig);
 
         if (friendSyncConfig.expiry().enabled()) {
-            scheduledThreadPool.scheduleWithFixedDelay(this::expireFriends, 10, friendSyncConfig.expiry().check(), TimeUnit.SECONDS);
+            scheduleAccountPoll(this::expireFriends, 10, friendSyncConfig.expiry().check());
         }
 
-        return this.initialized;
+        return isInitialized();
     }
 
-    /**
-     * A sub-session that is still logging in
-     *
-     * @param login The running login task
-     * @param isNew If the sub-session was just added, so isn't saved yet
-     */
-    private record PendingLogin(Future<?> login, boolean isNew) { }
+    private static final class SubSessionAccount {
+        final String id;
+        final StorageManager storage;
+        boolean saved;
+        LoginAttempt attempt;
 
-    /**
-     * Log in and create a sub-session using the default initial retry delay
-     *
-     * @see #startSubSession(String, boolean, long)
-     */
-    private void startSubSession(String id, boolean isNew) {
-        startSubSession(id, isNew, 30);
+        SubSessionAccount(String id, StorageManager storage, boolean saved) {
+            this.id = id;
+            this.storage = storage;
+            this.saved = saved;
+        }
     }
 
-    /**
-     * Log in and create a sub-session on the login executor
-     * New sub-sessions are only saved once logged in, and are deleted if the login doesn't finish
-     *
-     * @param id The ID of the sub-session to create
-     * @param isNew If the sub-session was just added, so isn't saved yet
-     * @param retryDelaySeconds How long to wait before retrying if this saved sub-session fails to log in
-     */
-    private void startSubSession(String id, boolean isNew, long retryDelaySeconds) {
-        FutureTask<Void> login = new FutureTask<>(() -> {
-            SubSessionManager subSessionManager;
-            try {
-                subSessionManager = new SubSessionManager(id, this, storageManager().subSession(id), notificationManager(), logger);
-                subSessionManager.init();
-                subSessionManager.friendManager().init(this.friendSyncConfig);
-            } catch (Exception e) {
-                // Cancelled by removing the sub-session or shutting down, which handle the cleanup
-                if (pendingSubSessions.remove(id) == null) {
-                    return;
-                }
+    private static final class LoginAttempt {
+        ScheduledFuture<?> retry;
+        FutureTask<Void> login;
+        SubSessionManager child;
+        boolean published;
+    }
 
-                if (e instanceof AuthenticationException auth) {
-                    logger.warn("Sub-session " + id + ": " + auth.getMessage());
-                }
-                if (isNew) {
-                    logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
-                    if (e instanceof IOException) {
-                        coreLogger.error("Failed to access sub-session storage for " + id, e);
-                    }
-                    deleteUnsavedSubSessionCache(id);
-                } else {
-                    String message = "Failed to create sub-session " + id + ", retrying in " + retryDelaySeconds + " seconds";
-                    if (e instanceof AuthenticationException) {
-                        logger.warn(message);
-                    } else {
-                        logger.error(message, e);
-                    }
-                    scheduleSubSessionRetry(id, retryDelaySeconds);
-                }
+    void loadSubSessions(CoreConfig.FriendSyncConfig config) {
+        synchronized (accountsLock) {
+            if (accountsStopping) {
                 return;
             }
-
-            synchronized (pendingSubSessions) {
-                // The sub-session was removed while we were finishing the login
-                if (pendingSubSessions.remove(id) == null) {
-                    subSessionManager.shutdown();
-                    return;
-                }
-
-                subSessionManagers.put(id, subSessionManager);
-                subSessionManager.queueParentRejoin();
-
-                if (isNew) {
-                    try {
-                        updateSavedSubSessions(ids -> ids.add(id));
-                    } catch (IOException e) {
-                        coreLogger.error("Failed to save sub-session " + id, e);
+            friendSyncConfig = config;
+            try {
+                for (String id : savedSubSessions()) {
+                    if (!subSessions.containsKey(id)) {
+                        startSubSession(new SubSessionAccount(id, storageManager().subSession(id), true));
                     }
                 }
+            } catch (IOException e) {
+                coreLogger.error("Failed to load sub-session list", e);
             }
-        }, null);
-
-        pendingSubSessions.put(id, new PendingLogin(login, isNew));
-        loginExecutor.execute(login);
+        }
     }
 
-    /**
-     * Schedule a retry for a failed sub-session login, backing off exponentially up to a cap
-     *
-     * @param id The ID of the sub-session to retry
-     * @param retryDelaySeconds The delay before this retry attempt
-     */
-    private void scheduleSubSessionRetry(String id, long retryDelaySeconds) {
-        long nextRetryDelaySeconds = Math.min(retryDelaySeconds * 2, 120); // Cap the retry delay at 2 minutes
+    private void startSubSession(SubSessionAccount account) {
+        if (subSessions.putIfAbsent(account.id, account) != null) {
+            return;
+        }
+        LoginAttempt attempt = new LoginAttempt();
+        account.attempt = attempt;
+        submitSubSessionLogin(account, attempt, INITIAL_LOGIN_RETRY_SECONDS);
+    }
+
+    private void submitSubSessionLogin(SubSessionAccount account, LoginAttempt attempt, long retryDelaySeconds) {
+        attempt.login = new FutureTask<>(() -> {
+            loginSubSession(account, attempt, retryDelaySeconds);
+            return null;
+        });
         try {
-            scheduledThreadPool.schedule(() -> {
-                synchronized (pendingSubSessions) {
+            loginExecutor.execute(attempt.login);
+        } catch (RejectedExecutionException e) {
+            retireSubSessionAttempt(account);
+            subSessions.remove(account.id, account);
+            coreLogger.error("Could not start login for sub-session " + account.id, e);
+        }
+    }
+
+    private void loginSubSession(SubSessionAccount account, LoginAttempt attempt, long retryDelaySeconds) {
+        SubSessionManager child;
+        try {
+            synchronized (accountsLock) {
+                if (!ownsAttempt(account, attempt)) {
+                    return;
+                }
+                child = createSubSession(account.id, account.storage);
+                attempt.child = child;
+            }
+
+            child.init();
+            synchronized (accountsLock) {
+                if (!ownsAttempt(account, attempt)) {
+                    return;
+                }
+                if (!child.isInitialized() || Thread.currentThread().isInterrupted()) {
+                    throw new SessionCreationException("Sub-session initialization did not complete");
+                }
+                validateSubSessionId(account.id);
+                if (!account.saved) {
+                    updateSavedSubSessions(ids -> ids.add(account.id));
+                    account.saved = true;
+                }
+                attempt.published = true;
+            }
+        } catch (Exception e) {
+            failSubSessionLogin(account, attempt, retryDelaySeconds, e);
+            return;
+        }
+
+        try {
+            child.friendManager().init(friendSyncConfig);
+            child.queueParentRejoin();
+        } finally {
+            synchronized (accountsLock) {
+                if (ownsAttempt(account, attempt)) {
+                    attempt.login = null;
+                }
+            }
+        }
+    }
+
+    SubSessionManager createSubSession(String id, StorageManager storage) {
+        return new SubSessionManager(id, this, storage, notificationManager(), logger);
+    }
+
+    private boolean ownsAttempt(SubSessionAccount account, LoginAttempt attempt) {
+        return !accountsStopping && subSessions.get(account.id) == account && account.attempt == attempt;
+    }
+
+    private void failSubSessionLogin(SubSessionAccount account, LoginAttempt attempt, long retryDelaySeconds, Exception failure) {
+        SubSessionManager child;
+        synchronized (accountsLock) {
+            if (!ownsAttempt(account, attempt)) {
+                return;
+            }
+            attempt.login = null;
+            child = retireSubSessionAttempt(account);
+            if (failure instanceof AuthenticationException auth) {
+                logger.warn("Sub-session " + account.id + ": " + auth.getMessage());
+            }
+            if (account.saved) {
+                String message = "Failed to create sub-session " + account.id + ", retrying in " + retryDelaySeconds + " seconds";
+                if (failure instanceof AuthenticationException) {
+                    logger.warn(message);
+                } else {
+                    logger.error(message, failure);
+                }
+                scheduleSubSessionRetry(account, retryDelaySeconds);
+            } else {
+                cleanupAbandonedSubSession(account);
+                subSessions.remove(account.id, account);
+                logger.warn("Sub-session " + account.id + " didn't finish logging in, removing it");
+                if (failure instanceof IOException) {
+                    coreLogger.error("Failed to save sub-session " + account.id, failure);
+                }
+            }
+        }
+        closeSubSession(child);
+    }
+
+    private void scheduleSubSessionRetry(SubSessionAccount account, long retryDelaySeconds) {
+        LoginAttempt attempt = new LoginAttempt();
+        account.attempt = attempt;
+        try {
+            attempt.retry = scheduledThreadPool.schedule(() -> {
+                synchronized (accountsLock) {
+                    if (!ownsAttempt(account, attempt) || attempt.retry == null) {
+                        return;
+                    }
+                    attempt.retry = null;
                     try {
-                        boolean alreadyStarted = subSessionManagers.containsKey(id) || pendingSubSessions.containsKey(id);
-                        if (!alreadyStarted && savedSubSessions().contains(id)) {
-                            startSubSession(id, false, nextRetryDelaySeconds);
+                        if (savedSubSessions().contains(account.id)) {
+                            submitSubSessionLogin(account, attempt, Math.min(retryDelaySeconds * 2, 120));
+                            return;
                         }
                     } catch (IOException e) {
                         coreLogger.error("Failed to load sub-session list for retry", e);
                     }
+                    subSessions.remove(account.id, account);
                 }
             }, retryDelaySeconds, TimeUnit.SECONDS);
-        } catch (RejectedExecutionException shuttingDown) {
-            logger.debug("Not retrying sub-session " + id + " as we are shutting down");
+        } catch (RejectedExecutionException e) {
+            subSessions.remove(account.id, account);
+            logger.debug("Could not schedule a retry for sub-session " + account.id);
         }
     }
 
-    /**
-     * Delete the cache for a sub-session
-     *
-     * @param id The ID of the sub-session
-     */
-    private void deleteSubSessionCache(String id) throws IOException {
-        storageManager().subSession(id).cleanup();
+    // Fence writes and cancel work before releasing the reservation or reusing the directory.
+    private SubSessionManager retireSubSessionAttempt(SubSessionAccount account) {
+        LoginAttempt attempt = account.attempt;
+        account.attempt = null;
+        if (attempt.retry != null) {
+            attempt.retry.cancel(false);
+        }
+        if (attempt.login != null) {
+            attempt.login.cancel(true);
+            if (loginExecutor instanceof ThreadPoolExecutor pool) {
+                pool.remove(attempt.login);
+            }
+        }
+        if (attempt.child != null) {
+            attempt.child.cancelAccountWork();
+        }
+        return attempt.child;
     }
 
-    private void deleteUnsavedSubSessionCache(String id) {
-        synchronized (pendingSubSessions) {
+    private void cleanupAbandonedSubSession(SubSessionAccount account) {
+        try {
+            account.storage.cleanup();
+        } catch (IOException | RuntimeException e) {
+            coreLogger.error("Failed to clean up unsaved sub-session " + account.id, e);
+        }
+    }
+
+    private void closeSubSession(SubSessionManager child) {
+        if (child != null) {
             try {
-                if (!pendingSubSessions.containsKey(id) && !subSessionManagers.containsKey(id)
-                        && !savedSubSessions().contains(id)) {
-                    deleteSubSessionCache(id);
-                }
-            } catch (IOException | RuntimeException e) {
-                coreLogger.error("Failed to clean up unsaved sub-session " + id, e);
+                child.shutdown();
+            } catch (RuntimeException e) {
+                coreLogger.error("Failed to shut down sub-session", e);
             }
         }
     }
@@ -327,7 +406,7 @@ public class SessionManager extends SessionManagerCore {
     }
 
     /**
-     * Modify and save the list of saved sub-session IDs while holding the pending account lock.
+     * Modify and save the list of saved sub-session IDs while holding the account lock.
      *
      * @param update The change to make to the list
      * @return If the update changed the list
@@ -344,13 +423,26 @@ public class SessionManager extends SessionManagerCore {
 
     @Override
     protected void onSessionCreated() {
-        for (SubSessionManager child : subSessionManagers.values()) {
-            scheduleSessionTask(child::queueParentRejoin, Duration.ZERO);
+        for (SubSessionManager child : activeSubSessions().values()) {
+            child.scheduleAccountJob(child::queueParentRejoin, Duration.ZERO);
+        }
+    }
+
+    Map<String, SubSessionManager> activeSubSessions() {
+        synchronized (accountsLock) {
+            Map<String, SubSessionManager> active = new HashMap<>();
+            for (SubSessionAccount account : subSessions.values()) {
+                if (account.attempt.published && account.attempt.child.isInitialized()) {
+                    active.put(account.id, account.attempt.child);
+                }
+            }
+            return active;
         }
     }
 
     ExpandedSessionInfo.Publication publication() {
-        return sessionInfo == null ? null : sessionInfo.publication();
+        ExpandedSessionInfo info = sessionInfo;
+        return info == null ? null : info.publication();
     }
 
     @Override
@@ -365,13 +457,15 @@ public class SessionManager extends SessionManagerCore {
      */
     private void expireFriends() {
         // Wait until every sub-session has logged in, otherwise we can't tell which friends are our own accounts
-        if (!pendingSubSessions.isEmpty()) {
-            return;
-        }
-
         List<SessionManagerCore> accounts = new ArrayList<>();
         accounts.add(this);
-        accounts.addAll(subSessionManagers.values());
+        synchronized (accountsLock) {
+            var active = activeSubSessions();
+            if (active.size() != subSessions.size()) {
+                return;
+            }
+            accounts.addAll(active.values());
+        }
 
         StorageManager.PlayerHistoryStorage playerHistory = storageManager().playerHistory();
         Instant expiry = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(friendSyncConfig.expiry().days()));
@@ -631,29 +725,34 @@ public class SessionManager extends SessionManagerCore {
     /**
      * Stop the current session and close the websocket
      */
+    @Override
     public void shutdown() {
+        List<SubSessionManager> children = new ArrayList<>();
+        synchronized (accountsLock) {
+            if (accountsStopping) {
+                return;
+            }
+            accountsStopping = true;
+            for (SubSessionAccount account : subSessions.values()) {
+                SubSessionManager child = retireSubSessionAttempt(account);
+                if (child != null) {
+                    children.add(child);
+                }
+                if (!account.saved) {
+                    logger.warn("Sub-session " + account.id + " didn't finish logging in, removing it");
+                    cleanupAbandonedSubSession(account);
+                }
+            }
+            subSessions.clear();
+            loginExecutor.shutdownNow();
+        }
         try {
             super.shutdown();
-
-            // Shutdown all sub-sessions
-            for (SubSessionManager subSessionManager : subSessionManagers.values()) {
-                subSessionManager.shutdown();
-            }
         } finally {
-            scheduledThreadPool.shutdownNow();
-
-            // Cancel pending logins, clearing them first so cancelling isn't logged as a failure
-            Map<String, PendingLogin> pendingLogins = new HashMap<>(pendingSubSessions);
-            pendingSubSessions.clear();
-            loginExecutor.shutdownNow();
-
-            // New sub-sessions that didn't finish logging in were never saved, so remove their cache
-            for (var entry : pendingLogins.entrySet()) {
-                if (entry.getValue().isNew()) {
-                    String id = entry.getKey();
-                    logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
-                    deleteUnsavedSubSessionCache(id);
-                }
+            try {
+                children.forEach(this::closeSubSession);
+            } finally {
+                scheduledThreadPool.shutdownNow();
             }
         }
     }
@@ -702,21 +801,24 @@ public class SessionManager extends SessionManagerCore {
      * @param id The ID of the sub-session to create
      */
     public void addSubSession(String id) {
-        synchronized (pendingSubSessions) {
+        synchronized (accountsLock) {
             try {
                 validateSubSessionId(id);
-                if (subSessionManagers.containsKey(id)) {
-                    coreLogger.error("Sub-session already exists with that ID");
+                if (accountsStopping || friendSyncConfig == null) {
+                    coreLogger.warn("The Xbox session is not ready.");
+                    return;
+                }
+                SubSessionAccount account = subSessions.get(id);
+                if (account != null) {
+                    coreLogger.error(account.attempt.published ? "Sub-session already exists with that ID"
+                        : "Sub-session with that ID is already being created");
                     return;
                 }
 
-                if (pendingSubSessions.containsKey(id)) {
-                    coreLogger.error("Sub-session with that ID is already being created");
-                    return;
-                }
-
+                boolean saved = savedSubSessions().contains(id);
+                StorageManager storage = storageManager().subSession(id);
                 coreLogger.info("Starting login for sub-session " + id + "...");
-                startSubSession(id, true);
+                startSubSession(new SubSessionAccount(id, storage, saved));
             } catch (IOException e) {
                 coreLogger.error("Failed to open sub-session storage", e);
             }
@@ -737,38 +839,41 @@ public class SessionManager extends SessionManagerCore {
             return;
         }
 
-        // Run off the calling thread as shutting down closes connections
-        scheduledThreadPool.execute(() -> {
-            try {
-                PendingLogin pendingLogin;
-                SubSessionManager subSessionManager;
-                synchronized (pendingSubSessions) {
-                    // A failed read or save leaves the running account and its cache intact.
-                    boolean wasSaved = updateSavedSubSessions(ids -> ids.remove(id));
-                    pendingLogin = pendingSubSessions.remove(id);
-                    subSessionManager = subSessionManagers.remove(id);
-                    if (pendingLogin == null && subSessionManager == null && !wasSaved) {
-                        coreLogger.error("Sub-session does not exist with that ID");
-                        return;
-                    }
-                }
-
-                if (pendingLogin != null) {
-                    pendingLogin.login().cancel(true);
-                }
-                if (subSessionManager != null) {
-                    subSessionManager.shutdown();
-                }
-                synchronized (pendingSubSessions) {
-                    if (!pendingSubSessions.containsKey(id) && !subSessionManagers.containsKey(id)) {
-                        deleteSubSessionCache(id);
-                    }
-                }
-                coreLogger.info("Removed sub-session with ID " + id);
-            } catch (IOException | RuntimeException e) {
-                coreLogger.error("Failed to remove sub-session " + id, e);
+        synchronized (accountsLock) {
+            if (!accountsStopping) {
+                SubSessionAccount expected = subSessions.get(id);
+                scheduleAccountJob(() -> removeSubSession(id, expected), Duration.ZERO);
             }
-        });
+        }
+    }
+
+    private void removeSubSession(String id, SubSessionAccount expected) {
+        SubSessionManager child = null;
+        try {
+            synchronized (accountsLock) {
+                if (accountsStopping || subSessions.get(id) != expected) {
+                    return;
+                }
+                StorageManager storage = expected == null ? storageManager().subSession(id) : expected.storage;
+                // A failed read or save leaves the running account and its cache intact.
+                boolean wasSaved = updateSavedSubSessions(ids -> ids.remove(id));
+                if (expected == null && !wasSaved) {
+                    coreLogger.error("Sub-session does not exist with that ID");
+                    return;
+                }
+                if (expected != null) {
+                    child = retireSubSessionAttempt(expected);
+                    subSessions.remove(id, expected);
+                }
+                storage.cleanup();
+            }
+        } catch (IOException | RuntimeException e) {
+            coreLogger.error("Failed to remove sub-session " + id, e);
+            return;
+        } finally {
+            closeSubSession(child);
+        }
+        coreLogger.info("Removed sub-session with ID " + id);
     }
 
     /**
@@ -778,19 +883,31 @@ public class SessionManager extends SessionManagerCore {
         coreLogger.info("Loading status of sessions...");
 
         // Run off the calling thread as this makes web requests
-        scheduledThreadPool.execute(() -> {
+        scheduleAccountJob(() -> {
             List<String> messages = new ArrayList<>();
 
             messages.add("Primary Session:");
             messages.add(" - Gamertag: " + getGamertag());
             messages.add("   Friends: " + friendCount());
 
-            if (!subSessionManagers.isEmpty()) {
-                messages.add("Sub-sessions: (" + subSessionManagers.size() + ")");
-                for (Map.Entry<String, SubSessionManager> subSession : subSessionManagers.entrySet()) {
-                    messages.add(" - ID: " + subSession.getKey());
-                    messages.add("   Gamertag: " + subSession.getValue().getGamertag());
-                    messages.add("   Friends: " + subSession.getValue().friendCount());
+            var active = activeSubSessions();
+            if (!active.isEmpty()) {
+                messages.add("Sub-sessions: (" + active.size() + ")");
+                for (Map.Entry<String, SubSessionManager> subSession : active.entrySet()) {
+                    SubSessionManager child = subSession.getValue();
+                    try {
+                        String gamertag = child.getGamertag();
+                        String friends = child.friendCount();
+                        if (child.isInitialized()) {
+                            messages.add(" - ID: " + subSession.getKey());
+                            messages.add("   Gamertag: " + gamertag);
+                            messages.add("   Friends: " + friends);
+                        }
+                    } catch (AuthenticationCancelledException e) {
+                        if (!child.isStopped()) {
+                            throw e;
+                        }
+                    }
                 }
             } else {
                 messages.add("No sub-sessions");
@@ -799,7 +916,7 @@ public class SessionManager extends SessionManagerCore {
             for (String message : messages) {
                 coreLogger.info(message);
             }
-        });
+        }, Duration.ZERO);
     }
 
     /**

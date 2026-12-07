@@ -31,10 +31,13 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.net.ssl.SSLSession;
 import java.lang.reflect.Proxy;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.SocketException;
@@ -61,6 +64,7 @@ import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -960,6 +964,409 @@ class SessionLifecycleTest {
             roster.put(Integer.toString(i), Map.of("constants", Map.of("system", Map.of("xuid", Integer.toString(100 + i)))));
         }
         return Constants.GSON.toJson(Map.of("members", roster));
+    }
+
+    @Test
+    void concurrentAddsReserveOneLoginAndWaitForInitialization(@TempDir Path directory) throws Exception {
+        var gate = new LoginBarrier();
+        try (var manager = new AccountPrimary(directory)) {
+            manager.inits.add(child -> {
+                child.completeLogin("cache");
+                gate.block();
+            });
+            var start = new CyclicBarrier(2);
+            var first = new FutureTask<>(() -> {
+                start.await(3, TimeUnit.SECONDS);
+                manager.addSubSession("account");
+                return null;
+            });
+            var second = new FutureTask<>(() -> {
+                start.await(3, TimeUnit.SECONDS);
+                manager.addSubSession("account");
+                return null;
+            });
+            new Thread(first).start();
+            new Thread(second).start();
+            first.get(3, TimeUnit.SECONDS);
+            second.get(3, TimeUnit.SECONDS);
+            assertEquals(1, manager.logins.tasks.size());
+
+            Thread login = manager.startLogin();
+            try {
+                assertTrue(gate.entered.await(3, TimeUnit.SECONDS));
+                assertTrue(manager.activeSubSessions().isEmpty());
+                assertNull(manager.storageManager().subSessions());
+            } finally {
+                gate.release.countDown();
+                joinLogin(login);
+            }
+            assertSame(manager.children.getFirst(), manager.activeSubSessions().get("account"));
+            assertEquals("[\"account\"]", manager.storageManager().subSessions());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void removedLoginCannotAffectItsReplacement(boolean lateFailure, @TempDir Path directory) throws Exception {
+        var old = new LoginBarrier();
+        try (var manager = new AccountPrimary(directory)) {
+            manager.inits.add(child -> {
+                child.completeLogin("abandoned cache");
+                old.block();
+                if (lateFailure) {
+                    throw new SessionCreationException("Late failure");
+                }
+            });
+            manager.inits.add(child -> child.completeLogin("replacement cache"));
+            manager.addSubSession("account");
+            Thread login = manager.startLogin();
+            try {
+                assertTrue(old.entered.await(3, TimeUnit.SECONDS));
+                manager.removeSubSession("account");
+                manager.clock.advance(Duration.ZERO);
+                assertTrue(old.interrupted.await(3, TimeUnit.SECONDS));
+                assertEquals("", manager.storageManager().subSession("account").cache());
+
+                manager.addSubSession("account");
+                manager.logins.advance(Duration.ZERO);
+                assertSame(manager.children.getLast(), manager.activeSubSessions().get("account"));
+            } finally {
+                old.release.countDown();
+                joinLogin(login);
+            }
+            assertTrue(manager.children.getFirst().isStopped());
+            assertSame(manager.children.getLast(), manager.activeSubSessions().get("account"));
+            assertEquals("[\"account\"]", manager.storageManager().subSessions());
+            assertEquals("replacement cache", manager.storageManager().subSession("account").cache());
+        }
+    }
+
+    @Test
+    void failedSavedIdWriteLeavesNoVisibleAccountOrAbandonedCache(@TempDir Path directory) throws Exception {
+        var storage = new AuthCacheFixture(directory.resolve("cache"));
+        try (var manager = new AccountPrimary(storage)) {
+            manager.loadSubSessions(ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone").friendSync());
+            manager.inits.add(child -> {
+                child.completeLogin("abandoned cache");
+                storage.failCommit();
+            });
+            manager.addSubSession("account");
+            manager.logins.advance(Duration.ZERO);
+
+            assertTrue(manager.activeSubSessions().isEmpty());
+            assertTrue(manager.children.getFirst().isStopped());
+            assertTrue(manager.clock.tasks.stream().allMatch(TestClock.TestTask::isCancelled));
+            assertNull(storage.subSessions());
+            assertEquals("", storage.subSession("account").cache());
+        }
+    }
+
+    @Test
+    void returningWithoutReadinessCannotSaveOrPublishAChild(@TempDir Path directory) throws Exception {
+        try (var manager = new AccountPrimary(directory)) {
+            manager.inits.add(child -> child.storageManager().cache("abandoned cache"));
+            manager.addSubSession("account");
+            manager.logins.advance(Duration.ZERO);
+
+            assertTrue(manager.activeSubSessions().isEmpty());
+            assertTrue(manager.children.getFirst().isStopped());
+            assertNull(manager.storageManager().subSessions());
+            assertEquals("", manager.storageManager().subSession("account").cache());
+        }
+    }
+
+    @Test
+    void savedLoginRetryKeepsCacheAndRemovalCancelsItsReservation(@TempDir Path directory) throws Exception {
+        try (var manager = new AccountPrimary(directory)) {
+            StorageManager storage = manager.storageManager();
+            storage.subSessions("[\"removed\",\"kept\"]");
+            for (int i = 0; i < 2; i++) {
+                manager.inits.add(child -> {
+                    child.completeLogin("saved cache");
+                    throw new SessionCreationException("Scripted login failure");
+                });
+            }
+            manager.inits.add(child -> {
+                assertEquals("saved cache", child.storageManager().cache());
+                child.completeLogin("relogged cache");
+            });
+            manager.loadSubSessions(ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone").friendSync());
+            manager.logins.advance(Duration.ZERO);
+            assertTrue(manager.activeSubSessions().isEmpty());
+            assertTrue(manager.children.stream().allMatch(SessionManagerCore::isStopped));
+            assertEquals("saved cache", storage.subSession("removed").cache());
+            var staleRetry = manager.clock.tasks.stream().filter(task -> !task.isCancelled())
+                .min(Comparator.comparingLong(task -> task.sequence)).orElseThrow();
+
+            manager.clock.advance(Duration.ofSeconds(29));
+            assertTrue(manager.logins.tasks.isEmpty());
+            manager.removeSubSession("removed");
+            manager.clock.advance(Duration.ZERO);
+            assertTrue(staleRetry.isCancelled());
+            staleRetry.command.run();
+            assertTrue(manager.logins.tasks.isEmpty());
+            assertEquals("[\"kept\"]", storage.subSessions());
+            assertEquals("", storage.subSession("removed").cache());
+
+            manager.clock.advance(Duration.ofSeconds(1));
+            manager.logins.advance(Duration.ZERO);
+            assertEquals(List.of("kept"), List.copyOf(manager.activeSubSessions().keySet()));
+            assertEquals("relogged cache", storage.subSession("kept").cache());
+            manager.shutdown();
+            assertEquals("[\"kept\"]", storage.subSessions());
+            assertEquals("relogged cache", storage.subSession("kept").cache());
+        }
+    }
+
+    @Test
+    void removalCancelsPresenceAndFriendWorkWhileSiblingUsesSharedScheduler(@TempDir Path directory) throws Exception {
+        try (var manager = new AccountPrimary(directory)) {
+            manager.inits.add(child -> child.completeLogin("removed"));
+            manager.addSubSession("removed");
+            manager.logins.advance(Duration.ZERO);
+            var removed = manager.children.getFirst();
+            removed.friendManager().add("123", "Queued");
+            var ownedJobs = List.copyOf(manager.clock.tasks);
+            assertEquals(4, ownedJobs.size(), "Presence, initial friend check, poll and mutation");
+
+            manager.inits.add(child -> child.completeLogin("kept"));
+            manager.addSubSession("kept");
+            manager.logins.advance(Duration.ZERO);
+            var kept = manager.children.getLast();
+            manager.removeSubSession("removed");
+            var removal = manager.clock.tasks.stream().max(Comparator.comparingLong(task -> task.sequence)).orElseThrow();
+            manager.clock.tasks.remove(removal);
+            removal.command.run();
+
+            assertTrue(ownedJobs.stream().allMatch(TestClock.TestTask::isCancelled));
+            ownedJobs.forEach(job -> job.command.run());
+            assertFalse(manager.clock.isShutdown());
+            manager.clock.advance(Duration.ofSeconds(60));
+            assertEquals(0, removed.friendPolls);
+            assertEquals(1, removed.presences);
+            assertEquals(2, kept.friendPolls);
+            assertSame(kept, manager.activeSubSessions().get("kept"));
+        }
+    }
+
+    @Test
+    void subSessionUsesOneParentPublicationPerJoin(@TempDir Path directory) throws Exception {
+        try (var manager = new AccountPrimary(directory)) {
+            manager.sessionInfo = new ExpandedSessionInfo("old-connection", "100",
+                new SessionInfo("Host", "World", 1, 10, "localhost", 19132));
+            manager.sessionInfo.publishReference("old-session", "old-handle");
+            manager.inits.add(child -> child.completeLogin("cache"));
+            manager.addSubSession("account");
+            manager.logins.advance(Duration.ZERO);
+            var child = manager.children.getFirst();
+            child.xbox.onNextSend = () -> {
+                manager.sessionInfo.setConnectionId("new-connection");
+                manager.sessionInfo.publishReference("new-session", "new-handle");
+            };
+            for (int i = 0; i < 2; i++) {
+                child.xbox.add(200, "{}");
+                child.xbox.add(201, "{\"id\":\"child-handle\"}");
+            }
+            manager.clock.advance(Duration.ZERO);
+            assertTrue(child.xbox.requests.get(0).path().contains("old-handle"));
+            assertTrue(child.xbox.requests.get(0).body().contains("old-connection"));
+            assertEquals("old-session", child.xbox.requests.get(1).handleTarget());
+            assertTrue(child.xbox.requests.get(2).path().contains("new-handle"));
+            assertTrue(child.xbox.requests.get(2).body().contains("new-connection"));
+            assertEquals("new-session", child.xbox.requests.get(3).handleTarget());
+        }
+    }
+
+    @Test
+    void idleAccountShutdownIsIdempotent(@TempDir Path directory) throws Exception {
+        var manager = new AccountPrimary(directory);
+        manager.shutdown();
+        manager.shutdown();
+        assertTrue(manager.clock.isShutdown());
+        assertTrue(manager.logins.isShutdown());
+        assertTrue(manager.activeSubSessions().isEmpty());
+    }
+
+    @Test
+    void shutdownCancelsRunningLoginAndPendingAccountJobs(@TempDir Path directory) throws Exception {
+        var gate = new LoginBarrier();
+        try (var manager = new AccountPrimary(directory)) {
+            manager.inits.add(child -> child.completeLogin("saved cache"));
+            manager.addSubSession("saved");
+            manager.logins.advance(Duration.ZERO);
+            var saved = manager.children.getFirst();
+            saved.friendManager().remove("123", "Queued");
+
+            manager.inits.add(child -> {
+                child.completeLogin("abandoned cache");
+                gate.block();
+            });
+            manager.addSubSession("abandoned");
+            Thread login = manager.startLogin();
+            try {
+                assertTrue(gate.entered.await(3, TimeUnit.SECONDS));
+                assertTimeoutPreemptively(Duration.ofSeconds(3), manager::shutdown);
+                assertTrue(gate.interrupted.await(3, TimeUnit.SECONDS));
+                assertTrue(manager.clock.tasks.stream().allMatch(TestClock.TestTask::isCancelled));
+            } finally {
+                gate.release.countDown();
+                joinLogin(login);
+            }
+            assertTrue(manager.activeSubSessions().isEmpty());
+            assertEquals("[\"saved\"]", manager.storageManager().subSessions());
+            assertEquals("", manager.storageManager().subSession("abandoned").cache());
+            assertEquals("saved cache", manager.storageManager().subSession("saved").cache());
+        }
+    }
+
+    @Test
+    void shutdownInterruptsInFlightChildPresence(@TempDir Path directory) throws Exception {
+        try (var manager = new AccountPrimary(directory)) {
+            manager.inits.add(child -> child.completeLogin("saved cache"));
+            manager.addSubSession("saved");
+            manager.logins.advance(Duration.ZERO);
+            var child = manager.children.getFirst();
+            var entered = new CountDownLatch(1);
+            var interrupted = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            child.onPresence = () -> {
+                entered.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    interrupted.countDown();
+                    Thread.currentThread().interrupt();
+                }
+            };
+            var heartbeat = manager.clock.tasks.stream().max(Comparator.comparingLong(task -> task.deadline)).orElseThrow();
+            Thread runner = new Thread(heartbeat, "Test account heartbeat");
+            runner.setDaemon(true);
+            runner.start();
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                assertTimeoutPreemptively(Duration.ofSeconds(3), manager::shutdown);
+                assertTrue(interrupted.await(3, TimeUnit.SECONDS));
+                assertTrue(heartbeat.isCancelled());
+                assertTrue(manager.activeSubSessions().isEmpty());
+            } finally {
+                release.countDown();
+                runner.join(3_000);
+            }
+            assertFalse(runner.isAlive());
+        }
+    }
+
+    private static void joinLogin(Thread thread) throws InterruptedException {
+        thread.join(3_000);
+        assertFalse(thread.isAlive(), "Login did not finish");
+    }
+
+    private static final class LoginBarrier {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final CountDownLatch interrupted = new CountDownLatch(1);
+
+        void block() throws SessionCreationException {
+            entered.countDown();
+            while (true) {
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) {
+                        throw new SessionCreationException("Test login was not released");
+                    }
+                    return;
+                } catch (InterruptedException e) {
+                    interrupted.countDown();
+                }
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface AccountInit {
+        void run(AccountChild child) throws IOException, SessionCreationException;
+    }
+
+    private static final class AccountPrimary extends SessionManager implements AutoCloseable {
+        final TestClock clock;
+        final TestClock logins;
+        final ArrayDeque<AccountInit> inits = new ArrayDeque<>();
+        final List<AccountChild> children = new ArrayList<>();
+
+        AccountPrimary(Path directory) throws Exception {
+            this(new AuthCacheFixture(directory.resolve("cache")));
+            loadSubSessions(ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone").friendSync());
+        }
+
+        AccountPrimary(StorageManager storage) {
+            this(storage, new TestClock(), new TestClock());
+        }
+
+        private AccountPrimary(StorageManager storage, TestClock clock, TestClock logins) {
+            super(storage, null, new TestLogger(), clock, logins);
+            this.clock = clock;
+            this.logins = logins;
+        }
+
+        @Override SubSessionManager createSubSession(String id, StorageManager storage) {
+            var child = new AccountChild(id, this, storage, inits.remove());
+            children.add(child);
+            return child;
+        }
+
+        Thread startLogin() {
+            Thread login = new Thread(logins.tasks.remove().command, "Test account login");
+            login.setDaemon(true);
+            login.start();
+            return login;
+        }
+
+        @Override public void close() { shutdown(); }
+    }
+
+    private static final class AccountChild extends SubSessionManager {
+        final AccountInit init;
+        final XboxScript xbox = new XboxScript();
+        final FriendManager friends;
+        Runnable onPresence = () -> {};
+        int friendPolls;
+        int presences;
+
+        AccountChild(String id, SessionManager parent, StorageManager storage, AccountInit init) {
+            super(id, parent, storage, null, parent.logger());
+            this.init = init;
+            friends = new FriendManager(null, logger, this) {
+                @Override public void acceptPendingFriendRequests() { friendPolls++; }
+            };
+        }
+
+        @Override public void init() throws SessionCreationException {
+            try {
+                init.run(this);
+            } catch (IOException e) {
+                throw new SessionCreationException("Test cache failure", e);
+            }
+        }
+
+        void completeLogin(String cache) throws IOException {
+            storageManager().cache(cache);
+            initialized = true;
+            updatePresence();
+        }
+
+        @Override public FriendManager friendManager() { return friends; }
+        @Override public String getXuid() { return "101"; }
+        @Override public String getTokenHeader() { return "test-token"; }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        <T> HttpResponse<T> sendXboxRequest(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            if (request.uri().toString().equals(Constants.USER_PRESENCE.formatted(getXuid()))) {
+                presences++;
+                onPresence.run();
+                return (HttpResponse<T>) new XboxReply(200, "", HttpHeaders.of(Map.of(), (key, value) -> true));
+            }
+            return xbox.send(request);
+        }
     }
 
     private static final class TestPrimary extends SessionManager implements AutoCloseable {

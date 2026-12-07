@@ -33,6 +33,7 @@ public class AuthManager {
     private volatile BedrockAuthManager authManager;
     private volatile Runnable onDeviceTokenRefreshCallback;
     private CompletableFuture<BedrockAuthManager> initialization;
+    private boolean closed;
 
     public AuthManager(NotificationManager notificationManager, StorageManager storageManager, Logger logger) {
         this(notificationManager, storageManager, logger, MinecraftAuth::createHttpClient);
@@ -117,6 +118,9 @@ public class AuthManager {
     }
 
     private void showSignInInstructions(MsaDeviceCode deviceCode) {
+        synchronized (this) {
+            ensureOpen();
+        }
         String verificationUri = deviceCode.getVerificationUri();
         String userCode = deviceCode.getUserCode();
         logger.info("To sign in, use a web browser to open the page " + verificationUri + " and enter the code " + userCode + " to authenticate.");
@@ -188,7 +192,7 @@ public class AuthManager {
     private void installListeners(BedrockAuthManager manager) {
         manager.getChangeListeners().add(() -> {
             synchronized (this) {
-                if (authManager == manager) {
+                if (!closed && authManager == manager) {
                     saveToCache(manager);
                 }
             }
@@ -212,6 +216,7 @@ public class AuthManager {
         CompletableFuture<BedrockAuthManager> attempt;
         boolean owner = false;
         synchronized (this) {
+            ensureOpen();
             if (authManager != null && authManager != rejected) {
                 return authManager;
             }
@@ -229,9 +234,10 @@ public class AuthManager {
                 BedrockAuthManager candidate = initialise(rejected != null);
                 checkInterrupted();
                 installListeners(candidate);
-                saveToCache(candidate);
-                checkInterrupted();
                 synchronized (this) {
+                    ensureOpen();
+                    checkInterrupted();
+                    saveToCache(candidate);
                     authManager = candidate;
                     attempt.complete(candidate);
                 }
@@ -256,6 +262,23 @@ public class AuthManager {
                 throw error;
             }
             throw (AuthenticationException) e.getCause();
+        }
+    }
+
+    // Fence cache writes before the account directory can be cleaned or reused.
+    synchronized void close() {
+        closed = true;
+        authManager = null;
+        onDeviceTokenRefreshCallback = null;
+        if (initialization != null) {
+            initialization.completeExceptionally(new AuthenticationCancelledException(
+                new CancellationException("Account stopped")));
+        }
+    }
+
+    private void ensureOpen() {
+        if (closed) {
+            throw new AuthenticationCancelledException(new CancellationException("Account stopped"));
         }
     }
 
@@ -288,8 +311,10 @@ public class AuthManager {
     /**
      * Sets or clears the callback for subsequent device token refreshes.
      */
-    public void setOnDeviceTokenRefreshCallback(Runnable onDeviceTokenRefreshCallback) {
-        this.onDeviceTokenRefreshCallback = onDeviceTokenRefreshCallback;
+    public synchronized void setOnDeviceTokenRefreshCallback(Runnable onDeviceTokenRefreshCallback) {
+        if (!closed) {
+            this.onDeviceTokenRefreshCallback = onDeviceTokenRefreshCallback;
+        }
     }
 
     public String getGamertag() {

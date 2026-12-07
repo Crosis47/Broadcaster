@@ -27,7 +27,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 
 public class FriendManager {
     private final HttpClient httpClient;
@@ -72,7 +71,7 @@ public class FriendManager {
         String lastResponse = "";
         try {
             // Get the list of friends from the api
-            lastResponse = httpClient.send(xboxFriendsRequest, HttpResponse.BodyHandlers.ofString()).body();
+            lastResponse = send(xboxFriendsRequest).body();
 
             // We sometimes get an empty response so don't try and parse it
             if (!lastResponse.isEmpty()) {
@@ -98,6 +97,9 @@ public class FriendManager {
      * @param gamertag The gamertag of the friend to add
      */
     public void add(String xuid, String gamertag) {
+        if (isCancelled()) {
+            return;
+        }
         // Remove the user from the remove list (if they are on it)
         toRemove.remove(xuid);
 
@@ -116,8 +118,12 @@ public class FriendManager {
      * @return True if the friend was added, false if they are already a friend
      */
     public boolean addIfRequired(String xuid, String gamertag) {
+        return addIfRequired(xuid, gamertag, sessionManager);
+    }
+
+    boolean addIfRequired(String xuid, String gamertag, SessionManagerCore requester) {
         // Check if they are already in the list to be added
-        if (toAdd.containsKey(xuid)) {
+        if (requester.isStopped() || isCancelled() || toAdd.containsKey(xuid)) {
             return false;
         }
 
@@ -130,7 +136,7 @@ public class FriendManager {
             .build();
 
         try {
-            HttpResponse<String> response = httpClient.send(xboxFriendStatus, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(xboxFriendStatus);
 
             if (response.statusCode() == 200) {
                 FriendStatusResponse statusResponse = Constants.GSON.fromJson(response.body(), FriendStatusResponse.class);
@@ -144,6 +150,9 @@ public class FriendManager {
             logger.debug("Failed to check if " + gamertag + " (" + xuid + ") is a friend: " + e.getMessage());
         }
 
+        if (requester.isStopped() || isCancelled()) {
+            return false;
+        }
         add(xuid, gamertag);
         return true;
     }
@@ -155,6 +164,9 @@ public class FriendManager {
      * @param gamertag The gamertag of the friend to remove
      */
     public void remove(String xuid, String gamertag) {
+        if (isCancelled()) {
+            return;
+        }
         // Try and get the gamertag from the cache if it wasn't provided
         if (gamertag == null) {
             Optional<PeopleResponse.Person> foundFriend = lastFriendCache().stream().filter(person -> person.xuid.equals(xuid)).findFirst();
@@ -182,7 +194,7 @@ public class FriendManager {
         initAutoFriend(friendSyncConfig);
 
         // Accept any pending friend requests if enabled incase we got any while offline
-        acceptPendingFriendRequests();
+        sessionManager.scheduleAccountJob(this::acceptPendingFriendRequests, Duration.ZERO);
     }
 
     /**
@@ -193,7 +205,8 @@ public class FriendManager {
     private void initAutoFriend(CoreConfig.FriendSyncConfig friendSyncConfig) {
         this.initialInvite = friendSyncConfig.initialInvite();
         if (friendSyncConfig.autoFriend()) {
-            sessionManager.scheduledThread().scheduleWithFixedDelay(this::acceptPendingFriendRequests, friendSyncConfig.updateInterval(), friendSyncConfig.updateInterval(), TimeUnit.SECONDS);
+            long interval = friendSyncConfig.updateInterval();
+            sessionManager.scheduleAccountPoll(this::acceptPendingFriendRequests, interval, interval);
         }
     }
 
@@ -220,13 +233,17 @@ public class FriendManager {
     /**
      * Calls the internal process to handle adding/removing friends if it isn't already running
      */
-    private void callInternalProcess() {
+    private synchronized void callInternalProcess() {
         // If we are already running then don't run again
-        if (internalScheduledFuture != null && !internalScheduledFuture.isDone()) {
+        if (isCancelled() || (internalScheduledFuture != null && !internalScheduledFuture.isDone())) {
             return;
         }
 
-        internalScheduledFuture = sessionManager.scheduledThread().submit(this::internalProcess);
+        scheduleFriendChanges(Duration.ZERO);
+    }
+
+    private synchronized void scheduleFriendChanges(Duration delay) {
+        internalScheduledFuture = sessionManager.scheduleAccountJob(this::internalProcess, delay);
     }
 
     /**
@@ -234,12 +251,21 @@ public class FriendManager {
      * This will also handle retrying requests if they fail due to rate limits or other errors
      */
     private void internalProcess() {
+        synchronized (this) {
+            // Wait until the scheduled future has been recorded.
+            if (isCancelled()) {
+                return;
+            }
+        }
         try {
             processFriendChanges();
         } catch (AuthenticationException e) {
+            if (isCancelled()) {
+                return;
+            }
             logger.warn(e.getMessage());
             if (!(e instanceof AuthenticationCancelledException || e instanceof AgeVerificationException)) {
-                internalScheduledFuture = sessionManager.scheduledThread().schedule(this::internalProcess, 15, TimeUnit.SECONDS);
+                scheduleFriendChanges(Duration.ofSeconds(15));
             }
         }
     }
@@ -255,6 +281,9 @@ public class FriendManager {
             // Create a copy of the list to iterate over, so we don't get a concurrent modification exception
             Map<String, String> toProcess = new HashMap<>(toAdd);
             for (Map.Entry<String, String> entry : toProcess.entrySet()) {
+                if (isCancelled()) {
+                    return;
+                }
                 // Create the request for adding the friend
                 HttpRequest xboxFriendRequest = HttpRequest.newBuilder()
                         .uri(URI.create(Constants.FRIEND.formatted(entry.getKey())))
@@ -263,7 +292,7 @@ public class FriendManager {
                         .build();
 
                 try {
-                    HttpResponse<String> response = httpClient.send(xboxFriendRequest, HttpResponse.BodyHandlers.ofString());
+                    HttpResponse<String> response = send(xboxFriendRequest);
                     if (response.statusCode() == 200) {
                         // The request was successful so remove them from the list
                         toAdd.remove(entry.getKey());
@@ -342,6 +371,9 @@ public class FriendManager {
                         }
                     }
                 } catch (JsonParseException | IOException | InterruptedException e) {
+                    if (isCancelled()) {
+                        return;
+                    }
                     logger.error("Failed to add " + entry.getValue() + " (" + entry.getKey() + ") as a friend: " + e.getMessage());
                     break;
                 }
@@ -354,6 +386,9 @@ public class FriendManager {
             // Create a copy of the list to iterate over, so we don't get a concurrent modification exception
             Map<String, String> toProcess = new HashMap<>(toRemove);
             for (Map.Entry<String, String> entry : toProcess.entrySet()) {
+                if (isCancelled()) {
+                    return;
+                }
                 // Create the request for removing the friend
                 HttpRequest xboxFriendRequest = HttpRequest.newBuilder()
                         .uri(URI.create(Constants.FRIEND.formatted(entry.getKey())))
@@ -362,7 +397,7 @@ public class FriendManager {
                         .build();
 
                 try {
-                    HttpResponse<String> response = httpClient.send(xboxFriendRequest, HttpResponse.BodyHandlers.ofString());
+                    HttpResponse<String> response = send(xboxFriendRequest);
                     if (response.statusCode() == 200 || response.statusCode() == 204) {
                         // The friend was removed successfully so remove them from the list
                         toRemove.remove(entry.getKey());
@@ -390,6 +425,9 @@ public class FriendManager {
                         logger.warn("Failed to remove " + entry.getValue() + " (" + entry.getKey() + ") as a friend: (" + response.statusCode() + ") " + response.body());
                     }
                 } catch (IOException | InterruptedException e) {
+                    if (isCancelled()) {
+                        return;
+                    }
                     logger.error("Failed to remove " + entry.getValue() + " (" + entry.getKey() + ") as a friend: " + e.getMessage());
                     break;
                 }
@@ -397,8 +435,8 @@ public class FriendManager {
         }
 
         // If we still have friends to add or remove then schedule another run after the retry after time
-        if (!toAdd.isEmpty() || !toRemove.isEmpty()) {
-            internalScheduledFuture = sessionManager.scheduledThread().schedule(this::internalProcess, retryAfter, TimeUnit.SECONDS);
+        if (!isCancelled() && (!toAdd.isEmpty() || !toRemove.isEmpty())) {
+            scheduleFriendChanges(Duration.ofSeconds(retryAfter));
         }
     }
 
@@ -425,7 +463,7 @@ public class FriendManager {
             .DELETE()
             .build();
 
-        HttpResponse<String> response = httpClient.send(declineRequest, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response = send(declineRequest);
         if (response.statusCode() != 200 && response.statusCode() != 204) {
             throw new RuntimeException(response.statusCode() + ": " + response.body());
         }
@@ -455,7 +493,7 @@ public class FriendManager {
      * Accept any pending friend requests if auto friend is enabled
      */
     public void acceptPendingFriendRequests() {
-        if (!autoFriend) {
+        if (!autoFriend || isCancelled()) {
             return;
         }
 
@@ -469,7 +507,7 @@ public class FriendManager {
                 .GET()
                 .build();
 
-            HttpResponse<String> response = httpClient.send(friendRequests, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(friendRequests);
             PeopleResponse friendRequestResponse = Constants.GSON.fromJson(response.body(), PeopleResponse.class);
 
             // We got no pending friend requests returned
@@ -489,9 +527,13 @@ public class FriendManager {
                 }
             }
         } catch (AuthenticationException e) {
-            logger.warn(e.getMessage());
+            if (!isCancelled()) {
+                logger.warn(e.getMessage());
+            }
         } catch (JsonParseException | IOException | InterruptedException e) {
-            logger.error("Failed to accept friend requests", e);
+            if (!isCancelled()) {
+                logger.error("Failed to accept friend requests", e);
+            }
         }
     }
 
@@ -502,7 +544,7 @@ public class FriendManager {
      */
     public void sendInvite(String xuid) {
         // Only invite if enabled
-        if (!initialInvite) {
+        if (!initialInvite || isCancelled()) {
             return;
         }
 
@@ -526,10 +568,33 @@ public class FriendManager {
                 .POST(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(createHandleContent)))
                 .build();
 
-            HttpResponse<String> inviteResponse = httpClient.send(sendInvite, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> inviteResponse = send(sendInvite);
             logger.debug(inviteResponse.body());
         } catch (IOException | InterruptedException e) {
-            logger.error("Failed to send invite to " + xuid + ": " + e.getMessage());
+            if (!isCancelled()) {
+                logger.error("Failed to send invite to " + xuid + ": " + e.getMessage());
+            }
         }
+    }
+
+    private boolean isCancelled() {
+        return sessionManager.isStopped() || Thread.currentThread().isInterrupted();
+    }
+
+    private HttpResponse<String> send(HttpRequest request) throws IOException, InterruptedException {
+        if (isCancelled()) {
+            throw new InterruptedException("Account stopped");
+        }
+        HttpResponse<String> response;
+        try {
+            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
+        }
+        if (isCancelled()) {
+            throw new InterruptedException("Account stopped");
+        }
+        return response;
     }
 }
