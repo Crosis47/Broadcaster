@@ -1,13 +1,15 @@
 package com.rtm516.mcxboxbroadcast.core;
 
-import com.google.gson.JsonParseException;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.Strictness;
 import com.rtm516.mcxboxbroadcast.core.models.gallery.GalleryImage;
 import com.rtm516.mcxboxbroadcast.core.models.gallery.GalleryResponse;
 import com.rtm516.mcxboxbroadcast.core.models.gallery.GalleryUploadResponse;
 
 import javax.imageio.ImageIO;
+import javax.imageio.stream.MemoryCacheImageInputStream;
 import java.awt.image.BufferedImage;
-import java.awt.image.DataBufferByte;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -15,159 +17,297 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.time.Instant;
-import java.util.zip.CRC32;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 public class GalleryManager {
-    private final HttpClient httpClient;
+    private static final URI GALLERY = URI.create(Constants.GALLERY);
+    private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
+    private static final int IMAGE_LIMIT = 4 * 1024 * 1024;
+    private static final int JSON_LIMIT = 256 * 1024;
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration SYNC_TIMEOUT = Duration.ofSeconds(15);
     private final Logger logger;
-    private final SessionManagerCore sessionManager;
+    private final Supplier<String> xuid;
+    private final Supplier<String> token;
+    private final Exchange exchange;
+    private Match previousMatch;
 
-    public GalleryManager(HttpClient httpClient, Logger logger, SessionManagerCore sessionManager) {
-        this.httpClient = httpClient;
-        this.logger = logger;
-        this.sessionManager = sessionManager;
+    public GalleryManager(Logger logger, SessionManagerCore sessionManager) {
+        this(logger, sessionManager::getXuid, sessionManager::getMCTokenHeader, GalleryManager::send);
     }
 
-    public boolean setShowcase(File imageFile) {
-        GalleryImage[] existingImages = getImages();
-        if (existingImages == null) {
-            logger.error("Unable to set showcase image, you are likely being rate limited");
-            return false;
-        }
+    GalleryManager(Logger logger, Supplier<String> xuid, Supplier<String> token, Exchange exchange) {
+        this.logger = logger;
+        this.xuid = xuid;
+        this.token = token;
+        this.exchange = exchange;
+    }
 
-        String newImageId = null;
-
-        if (existingImages.length >= 1) {
-            // Check if the image is already set as the showcase image by comparing the hash of the image data
-            try {
-                BufferedImage newImageData = ImageIO.read(imageFile);
-                String newImageHash = getImageHash(newImageData);
-
-                // Loop through existing images and compare hashes
-                for (GalleryImage image : existingImages) {
-                    BufferedImage imageData = getImage(image);
-                    String imageHash = getImageHash(imageData);
-
-                    if (newImageHash.equals(imageHash)) {
-                        newImageId = image.id();
-                        logger.info("Showcase image is already set, skipping upload");
-                        break;
+    public synchronized boolean setShowcase(File imageFile) {
+        long deadline = System.nanoTime() + SYNC_TIMEOUT.toNanos();
+        try {
+            Path path = imageFile.toPath();
+            BasicFileAttributes attributes = Files.readAttributes(path, BasicFileAttributes.class);
+            if (!attributes.isRegularFile() || attributes.size() > IMAGE_LIMIT) {
+                throw new IOException("Showcase file is not a supported regular image file");
+            }
+            String account = xuid.get();
+            if (account == null || !account.matches("[0-9]{1,20}")) {
+                throw new IOException("Invalid gallery account");
+            }
+            String authorization = token.get();
+            if (authorization == null || authorization.isBlank()) {
+                throw new IOException("Gallery credentials unavailable");
+            }
+            GalleryImage[] images = getImages(account, authorization, deadline);
+            if (previousMatch != null && previousMatch.matches(account, path, attributes, images)) {
+                return true;
+            }
+            byte[] bytes;
+            try (var input = Files.newInputStream(path)) {
+                bytes = input.readNBytes(IMAGE_LIMIT + 1);
+            }
+            byte[] wanted = getImageHash(bytes);
+            boolean unfeaturedMatch = false;
+            IOException unreadable = null;
+            for (GalleryImage image : images) {
+                try {
+                    if (MessageDigest.isEqual(wanted, getImageHash(getImage(image, authorization, deadline)))) {
+                        if (image.isFeatured()) {
+                            previousMatch = new Match(account, path, attributes, image);
+                            return true;
+                        }
+                        unfeaturedMatch = true;
                     }
-
+                } catch (IOException e) {
+                    unreadable = e;
                 }
-            } catch (IOException e) {
-                logger.error("Failed to read new showcase image file", e);
+            }
+            if (unfeaturedMatch) {
+                logger.warn("Screenshot matches an unfeatured gallery item. Select it on the profile page.");
                 return false;
             }
+            if (unreadable != null) {
+                throw unreadable;
+            }
+            GalleryImage uploaded = uploadImage(bytes, attributes, authorization, deadline);
+            previousMatch = new Match(account, path, attributes, uploaded);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | RuntimeException e) {
+            // Avoid logging service response bodies and signed image URLs.
+            logger.warn("Showcase image sync could not be confirmed: "
+                    + (e instanceof IOException ? e.getMessage() : "invalid gallery response or local image"));
         }
+        return false;
+    }
 
-        if (newImageId == null) {
-            newImageId = uploadImage(imageFile, true);
+    private GalleryImage[] getImages(String account, String authorization, long deadline) throws IOException, InterruptedException {
+        URI uri = URI.create(GALLERY + "/xuid/" + account);
+        GalleryResponse response = JSON.fromJson(json(get(uri, authorization, JSON_LIMIT, deadline)), GalleryResponse.class);
+        GalleryImage[] images = response == null || response.result() == null ? null : response.result().showcasedImages();
+        if (images == null || images.length > 64) {
+            throw new IOException("Unsupported gallery list");
         }
-
-        if (newImageId == null) {
-            return false;
+        for (GalleryImage image : images) {
+            if (image == null || image.id() == null || image.id().isBlank() || image.isFeatured() == null
+                    || image.url() == null || image.url().isBlank()) {
+                throw new IOException("Incomplete gallery item");
+            }
         }
+        return images;
+    }
 
-        for (GalleryImage image : existingImages) {
-            if (image.id().equals(newImageId)) {
+    private byte[] getImage(GalleryImage image, String authorization, long deadline) throws IOException, InterruptedException {
+        URI uri;
+        try {
+            uri = URI.create(image.url());
+        } catch (IllegalArgumentException e) {
+            throw new IOException("Invalid gallery image URL");
+        }
+        return get(uri, authorization, IMAGE_LIMIT, deadline);
+    }
+
+    private byte[] get(URI uri, String authorization, int limit, long deadline) throws IOException, InterruptedException {
+        HttpRequest request = request(uri, authorization).GET().build();
+        IOException failure = null;
+        for (int attempt = 0; attempt < 2 && deadline - System.nanoTime() > 0; attempt++) {
+            Response response;
+            try {
+                response = exchange.send(request, limit, deadline);
+            } catch (IOException e) {
+                failure = e;
                 continue;
             }
-            deleteImage(image.id());
-        }
-
-        return true;
-    }
-
-    private String uploadImage(File imageFile, boolean isFeatured) {
-        try {
-            HttpRequest uploadImageRequest = HttpRequest.newBuilder()
-                .uri(URI.create(Constants.GALLERY))
-                .header("Authorization", sessionManager.getMCTokenHeader())
-                .header("content-type", "application/octet-stream")
-                .header("x-ms-showcased-featured", String.valueOf(isFeatured))
-                .header("x-ms-showcased-timetaken", Instant.ofEpochMilli(imageFile.lastModified()).toString())
-                .POST(HttpRequest.BodyPublishers.ofFile(imageFile.toPath()))
-                .build();
-
-            HttpResponse<String> response = httpClient.send(uploadImageRequest, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 202) {
-                logger.error("Failed to upload and set featured gallery image: " + response.body());
-                return null;
+            if (response.status() == 200) {
+                return response.body();
             }
-
-            GalleryImage image = Constants.GSON.fromJson(response.body(), GalleryUploadResponse.class).result();
-
-            return image.id();
-        } catch (JsonParseException | InterruptedException | IOException e) {
-            logger.error("Failed to upload and set featured gallery image", e);
-        }
-
-        return null;
-    }
-
-    private void deleteImage(String imageId) {
-        HttpRequest deleteImageRequest = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.GALLERY + "/" + imageId))
-            .header("Authorization", sessionManager.getMCTokenHeader())
-            .DELETE()
-            .build();
-
-        try {
-            httpClient.send(deleteImageRequest, HttpResponse.BodyHandlers.ofString());
-        } catch (JsonParseException | InterruptedException | IOException e) {
-            logger.error("Failed to delete gallery image", e);
-        }
-    }
-
-    private GalleryImage[] getImages() {
-        HttpRequest getImagesRequest = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.GALLERY + "/xuid/" + sessionManager.getXuid()))
-            .header("Authorization", sessionManager.getMCTokenHeader())
-            .GET()
-            .build();
-
-        try {
-            HttpResponse<String> response = httpClient.send(getImagesRequest, HttpResponse.BodyHandlers.ofString());
-            GalleryResponse.Result result = Constants.GSON.fromJson(response.body(), GalleryResponse.class).result();
-            if (result == null) {
-                throw new RuntimeException("Gallery response result is null");
+            failure = new IOException("Gallery read returned HTTP " + response.status());
+            if (response.status() < 500) {
+                break;
             }
-            return result.showcasedImages();
-        } catch (InterruptedException | IOException | RuntimeException e) {
-            logger.error("Failed to get gallery images", e);
         }
-
-        return null;
+        throw failure != null ? failure : new IOException("Gallery sync timed out");
     }
 
-    private BufferedImage getImage(GalleryImage image) {
-        HttpRequest getImageRequest = HttpRequest.newBuilder()
-            .uri(URI.create(image.url()))
-            .header("Authorization", sessionManager.getMCTokenHeader())
-            .GET()
-            .build();
+    private GalleryImage uploadImage(byte[] bytes, BasicFileAttributes attributes, String authorization, long deadline)
+            throws IOException, InterruptedException {
+        HttpRequest upload = request(GALLERY, authorization)
+                .header("Content-Type", "application/octet-stream")
+                .header("x-ms-showcased-featured", "true")
+                .header("x-ms-showcased-timetaken", attributes.lastModifiedTime().toInstant().toString())
+                .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
+        // A timed-out POST may have succeeded. A later sync starts by reading the gallery again.
+        Response result = exchange.send(upload, JSON_LIMIT, deadline);
+        if (result.status() != 202) {
+            throw new IOException("Gallery upload returned HTTP " + result.status());
+        }
+        GalleryUploadResponse response = JSON.fromJson(json(result.body()), GalleryUploadResponse.class);
+        GalleryImage image = response == null ? null : response.result();
+        if (image == null || image.id() == null || image.id().isBlank() || !Boolean.TRUE.equals(image.isFeatured())) {
+            throw new IOException("Gallery upload did not confirm a featured image");
+        }
+        return image;
+    }
 
+    private static String json(byte[] bytes) throws IOException {
+        return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+    }
+
+    static HttpRequest.Builder request(URI uri, String authorization) throws IOException {
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || !GALLERY.getHost().equalsIgnoreCase(uri.getHost())
+                || (uri.getPort() != -1 && uri.getPort() != 443) || uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
+            throw new IOException("Unapproved gallery image destination");
+        }
+        return HttpRequest.newBuilder(uri).timeout(REQUEST_TIMEOUT).header("Authorization", authorization);
+    }
+
+    private static byte[] getImageHash(byte[] bytes) throws IOException {
+        if (bytes.length > IMAGE_LIMIT) {
+            throw new IOException("Showcase image exceeds the byte limit");
+        }
+        try (var stream = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
+            var readers = ImageIO.getImageReaders(stream);
+            if (!readers.hasNext()) {
+                throw new IOException("Unsupported showcase image");
+            }
+            var reader = readers.next();
+            try {
+                reader.setInput(stream, true, true);
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+                if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || (long) width * height > 8_000_000) {
+                    throw new IOException("Showcase image exceeds the dimension limit");
+                }
+                BufferedImage image = reader.read(0);
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                ByteBuffer row = ByteBuffer.allocate(4 * width);
+                digest.update(ByteBuffer.allocate(8).putInt(width).putInt(height).array());
+                int[] pixels = new int[width];
+                for (int y = 0; y < height; y++) {
+                    row.clear();
+                    image.getRGB(0, y, width, 1, pixels, 0, width);
+                    row.asIntBuffer().put(pixels);
+                    digest.update(row.array());
+                }
+                return digest.digest();
+            } finally {
+                reader.dispose();
+            }
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private record Match(String account, Path path, BasicFileAttributes attributes, GalleryImage image) {
+        boolean matches(String currentAccount, Path currentPath, BasicFileAttributes current, GalleryImage[] candidates) {
+            if (!account.equals(currentAccount) || !path.equals(currentPath) || attributes.size() != current.size()
+                    || !attributes.lastModifiedTime().equals(current.lastModifiedTime())
+                    || !java.util.Objects.equals(attributes.fileKey(), current.fileKey())
+                    || image.lastModified() == null || image.lastModified().isBlank() || image.url() == null) {
+                return false;
+            }
+            for (GalleryImage candidate : candidates) {
+                if (candidate.isFeatured() && image.id().equals(candidate.id()) && image.url().equals(candidate.url())
+                        && image.lastModified().equals(candidate.lastModified())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    @FunctionalInterface
+    interface Exchange {
+        Response send(HttpRequest request, int limit, long deadline) throws IOException, InterruptedException;
+    }
+
+    record Response(int status, byte[] body) {}
+
+    private static final class Client {
+        private static final HttpClient INSTANCE = HttpClient.newBuilder()
+                .connectTimeout(REQUEST_TIMEOUT).followRedirects(HttpClient.Redirect.NEVER).build();
+    }
+
+    private static Response send(HttpRequest request, int limit, long deadline) throws IOException, InterruptedException {
+        long remaining = Math.min(REQUEST_TIMEOUT.toNanos(), deadline - System.nanoTime());
+        if (remaining <= 0) {
+            throw new IOException("Gallery sync timed out");
+        }
+        var future = Client.INSTANCE.sendAsync(request, info -> new LimitedBody(limit));
         try {
-            HttpResponse<byte[]> response = httpClient.send(getImageRequest, HttpResponse.BodyHandlers.ofByteArray());
-            return ImageIO.read(new ByteArrayInputStream(response.body()));
-        } catch (InterruptedException | IOException ignored) {
+            var response = future.get(remaining, TimeUnit.NANOSECONDS);
+            return new Response(response.statusCode(), response.body());
+        } catch (TimeoutException e) {
+            throw new IOException("Gallery request timed out");
+        } catch (ExecutionException e) {
+            throw new IOException("Gallery response could not be read");
+        } finally {
+            if (!future.isDone()) {
+                future.cancel(true);
+            }
         }
-
-        return null;
     }
 
-    private String getImageHash(BufferedImage image) {
-        if (image == null) {
-            return "";
+    private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
+        private final HttpResponse.BodySubscriber<byte[]> body = HttpResponse.BodySubscribers.ofByteArray();
+        private long remaining;
+        private Flow.Subscription subscription;
+
+        LimitedBody(int limit) { remaining = limit; }
+
+        @Override public CompletionStage<byte[]> getBody() { return body.getBody(); }
+        @Override public void onSubscribe(Flow.Subscription subscription) {
+            this.subscription = subscription;
+            body.onSubscribe(subscription);
         }
-
-        byte[] data = ((DataBufferByte) image.getRaster().getDataBuffer()).getData();
-
-        CRC32 digest = new CRC32();
-        digest.update(data, 0, data.length);
-
-        return String.format("%08x", digest.getValue());
+        @Override public void onNext(List<ByteBuffer> buffers) {
+            for (ByteBuffer buffer : buffers) {
+                remaining -= buffer.remaining();
+                if (remaining < 0) {
+                    subscription.cancel();
+                    body.onError(new IOException("Gallery response exceeds the byte limit"));
+                    return;
+                }
+            }
+            body.onNext(buffers);
+        }
+        @Override public void onError(Throwable failure) { body.onError(failure); }
+        @Override public void onComplete() { body.onComplete(); }
     }
 }

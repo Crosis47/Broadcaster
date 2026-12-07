@@ -3,11 +3,13 @@ package com.rtm516.mcxboxbroadcast.core.storage;
 import java.io.File;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.regex.Pattern;
 
 public interface StorageManager {
     String cache() throws IOException;
     void cache(String data) throws IOException;
 
+    /** Returns null only if the saved list is absent. */
     String subSessions() throws IOException;
     void subSessions(String data) throws IOException;
 
@@ -17,13 +19,30 @@ public interface StorageManager {
     String currentSessionResponse() throws IOException;
     void currentSessionResponse(String data) throws IOException;
 
-    StorageManager subSession(String id);
+    /** Resolves an account without creating its directory. */
+    StorageManager subSession(String id) throws IOException;
 
     File screenshot();
 
     void cleanup() throws IOException;
 
     PlayerHistoryStorage playerHistory();
+
+    static void validateSubSessionId(String id) throws IOException {
+        if (id == null || id.isBlank() || id.endsWith(".") || id.endsWith(" ")
+                || InvalidId.CHARACTER.matcher(id).find() || InvalidId.DEVICE.matcher(id).matches()) {
+            throw new IOException("Invalid sub-session ID");
+        }
+    }
+
+    final class InvalidId {
+        private static final Pattern CHARACTER = Pattern.compile("[/\\\\:<>\"|?*\\p{Cc}]");
+        private static final Pattern DEVICE = Pattern.compile(
+                "(?i)(?:CON|PRN|AUX|NUL|CONIN\\$|CONOUT\\$|(?:COM|LPT)[1-9¹²³])(?: *\\..*)?");
+
+        private InvalidId() {
+        }
+    }
 
     interface PlayerHistoryStorage {
         Instant lastSeen(String xuid) throws IOException;

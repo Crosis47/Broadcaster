@@ -83,11 +83,11 @@ Note: This also requires a MongoDB instance to be running
 ## Custom Image
 ![Custom image](https://github.com/user-attachments/assets/b00832fd-8fa6-4c7a-b764-342bcf6fc037)
 
-You can add a custom image to the profile page for the account by placing a `screenshot.jpg` in the same directory as the `config.yml`.
+Place `screenshot.jpg` next to `config.yml` to sync an optional featured image on the broadcasting account’s profile page. The broadcast starts even if the gallery is unavailable.
 
 The best settings for this image are `1200x675`, quality `90` and chroma subsampling `4:2:0`.
 
-This can take a few minutes to update on the Xbox Live servers and show ingame.
+Broadcaster reuses a matching featured image or requests that a new upload be featured. Existing gallery media is preserved. If the screenshot matches an unfeatured item, select that item on the profile page. Sync can also stop if the gallery response cannot confirm featuring or serves images from an unsupported host. Confirmed changes can take a few minutes to appear in-game.
 
 ## Commands
 For the extension version prefix with `/mcxboxbroadcast`

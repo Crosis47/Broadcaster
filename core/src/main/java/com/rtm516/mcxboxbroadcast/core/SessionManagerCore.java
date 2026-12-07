@@ -76,6 +76,7 @@ public abstract class SessionManagerCore {
     // Lifecycle work and primary session writes share this object's monitor. Transport callbacks
     // enqueue work without taking it. Shutdown can cancel the worker before waiting for the monitor.
     private volatile ScheduledFuture<?> lifecycleTask;
+    private ScheduledFuture<?> showcaseTask;
     private volatile boolean stopped;
     private long lifecycleGeneration;
     private long renewalDeadline;
@@ -110,7 +111,7 @@ public abstract class SessionManagerCore {
         this.authManager = new AuthManager(notificationManager, storageManager, logger);
 
         this.friendManager = new FriendManager(httpClient, logger, this);
-        this.galleryManager = new GalleryManager(httpClient, logger, this);
+        this.galleryManager = new GalleryManager(logger, this);
     }
 
     /**
@@ -296,18 +297,7 @@ public abstract class SessionManagerCore {
             connectNetherNet(false);
         }
 
-        // Set the showcase image to the current screenshot
         ensureRunning();
-        if (initializeShowcase) {
-            File imageFile = storageManager.screenshot();
-            if (imageFile.exists()) {
-                logger.info("Setting showcase image");
-                if (galleryManager.setShowcase(imageFile)) {
-                    logger.info("Successfully set showcase image");
-                }
-            }
-        }
-
         publishSession();
         if (sessionInfo != null && !connectionsHealthy()) {
             throw new SessionCreationException("A session WebSocket closed during publication");
@@ -315,6 +305,29 @@ public abstract class SessionManagerCore {
 
         ensureRunning();
         onSessionCreated();
+        if (initializeShowcase && storageManager != null) {
+            scheduleShowcase();
+        }
+    }
+
+    private synchronized void scheduleShowcase() {
+        if (stopped || (showcaseTask != null && !showcaseTask.isDone())) {
+            return;
+        }
+        try {
+            showcaseTask = scheduledThread().schedule(() -> {
+                try {
+                    File screenshot = storageManager.screenshot();
+                    if (screenshot.isFile() && galleryManager().setShowcase(screenshot)) {
+                        logger.info("Showcase image confirmed by the gallery");
+                    }
+                } catch (RuntimeException e) {
+                    logger.warn("Could not sync the optional showcase image");
+                }
+            }, 0, TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException ignored) {
+            // The session is shutting down.
+        }
     }
 
     /**
@@ -971,6 +984,9 @@ public abstract class SessionManagerCore {
         }
         synchronized (this) {
             initialized = false;
+            if (showcaseTask != null) {
+                showcaseTask.cancel(true);
+            }
             if (lifecycleTask != null) {
                 lifecycleTask.cancel(false);
                 lifecycleTask = null;

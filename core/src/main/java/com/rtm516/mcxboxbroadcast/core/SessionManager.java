@@ -1,6 +1,10 @@
 package com.rtm516.mcxboxbroadcast.core;
 
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonParseException;
+import com.google.gson.Strictness;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
@@ -21,7 +25,6 @@ import java.net.http.HttpResponse;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -46,6 +49,10 @@ import java.util.function.Predicate;
  */
 public class SessionManager extends SessionManagerCore {
     private static final SecureRandom NONCE_RANDOM = new SecureRandom();
+    private static final Gson SAVED_SESSIONS_GSON = new GsonBuilder()
+            .disableHtmlEscaping()
+            .setStrictness(Strictness.STRICT)
+            .create();
 
     private final ScheduledExecutorService scheduledThreadPool;
     private final ExecutorService loginExecutor;
@@ -122,8 +129,12 @@ public class SessionManager extends SessionManagerCore {
         friendManager().init(this.friendSyncConfig);
 
         // Create the sub-sessions in parallel
-        for (String subSession : savedSubSessions()) {
-            startSubSession(subSession, false);
+        try {
+            for (String subSession : savedSubSessions()) {
+                startSubSession(subSession, false);
+            }
+        } catch (IOException e) {
+            coreLogger.error("Failed to load sub-session list", e);
         }
 
         if (friendSyncConfig.expiry().enabled()) {
@@ -173,7 +184,10 @@ public class SessionManager extends SessionManagerCore {
 
                 if (isNew) {
                     logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
-                    deleteSubSessionCache(id);
+                    if (e instanceof IOException) {
+                        coreLogger.error("Failed to access sub-session storage for " + id, e);
+                    }
+                    deleteUnsavedSubSessionCache(id);
                 } else {
                     logger.error("Failed to create sub-session " + id + ", retrying in " + retryDelaySeconds + " seconds", e);
                     scheduleSubSessionRetry(id, retryDelaySeconds);
@@ -191,7 +205,11 @@ public class SessionManager extends SessionManagerCore {
                 subSessionManagers.put(id, subSessionManager);
 
                 if (isNew) {
-                    updateSavedSubSessions(ids -> ids.add(id));
+                    try {
+                        updateSavedSubSessions(ids -> ids.add(id));
+                    } catch (IOException e) {
+                        coreLogger.error("Failed to save sub-session " + id, e);
+                    }
                 }
             }
         }, null);
@@ -210,11 +228,16 @@ public class SessionManager extends SessionManagerCore {
         long nextRetryDelaySeconds = Math.min(retryDelaySeconds * 2, 120); // Cap the retry delay at 2 minutes
         try {
             scheduledThreadPool.schedule(() -> {
-                boolean alreadyStarted = subSessionManagers.containsKey(id) || pendingSubSessions.containsKey(id);
-                if (alreadyStarted || !savedSubSessions().contains(id)) {
-                    return;
+                synchronized (pendingSubSessions) {
+                    try {
+                        boolean alreadyStarted = subSessionManagers.containsKey(id) || pendingSubSessions.containsKey(id);
+                        if (!alreadyStarted && savedSubSessions().contains(id)) {
+                            startSubSession(id, false, nextRetryDelaySeconds);
+                        }
+                    } catch (IOException e) {
+                        coreLogger.error("Failed to load sub-session list for retry", e);
+                    }
                 }
-                startSubSession(id, false, nextRetryDelaySeconds);
             }, retryDelaySeconds, TimeUnit.SECONDS);
         } catch (RejectedExecutionException shuttingDown) {
             logger.debug("Not retrying sub-session " + id + " as we are shutting down");
@@ -226,12 +249,26 @@ public class SessionManager extends SessionManagerCore {
      *
      * @param id The ID of the sub-session
      */
-    private void deleteSubSessionCache(String id) {
-        try {
-            storageManager().subSession(id).cleanup();
-        } catch (IOException | RuntimeException e) {
-            coreLogger.error("Failed to delete sub-session cache file", e);
+    private void deleteSubSessionCache(String id) throws IOException {
+        storageManager().subSession(id).cleanup();
+    }
+
+    private void deleteUnsavedSubSessionCache(String id) {
+        synchronized (pendingSubSessions) {
+            try {
+                if (!pendingSubSessions.containsKey(id) && !subSessionManagers.containsKey(id)
+                        && !savedSubSessions().contains(id)) {
+                    deleteSubSessionCache(id);
+                }
+            } catch (IOException | RuntimeException e) {
+                coreLogger.error("Failed to clean up unsaved sub-session " + id, e);
+            }
         }
+    }
+
+    private void validateSubSessionId(String id) throws IOException {
+        StorageManager.validateSubSessionId(id);
+        storageManager().subSession(id);
     }
 
     /**
@@ -239,36 +276,46 @@ public class SessionManager extends SessionManagerCore {
      *
      * @return The saved sub-session IDs
      */
-    private Set<String> savedSubSessions() {
+    private Set<String> savedSubSessions() throws IOException {
         Set<String> ids = new LinkedHashSet<>();
+        String subSessionsJson = storageManager().subSessions();
+        if (subSessionsJson == null) {
+            return ids;
+        }
+
+        JsonElement list;
         try {
-            String subSessionsJson = storageManager().subSessions();
-            if (!subSessionsJson.isBlank()) {
-                ids.addAll(Arrays.asList(Constants.GSON.fromJson(subSessionsJson, String[].class)));
+            list = SAVED_SESSIONS_GSON.fromJson(subSessionsJson, JsonElement.class);
+        } catch (JsonParseException e) {
+            throw new IOException("Invalid saved sub-session JSON", e);
+        }
+        if (list == null || !list.isJsonArray()) {
+            throw new IOException("Saved sub-sessions must be a JSON array");
+        }
+        for (JsonElement entry : list.getAsJsonArray()) {
+            if (!entry.isJsonPrimitive() || !entry.getAsJsonPrimitive().isString()) {
+                throw new IOException("Saved sub-session IDs must be JSON strings");
             }
-        } catch (JsonParseException | IOException e) {
-            coreLogger.error("Failed to load sub-session list", e);
+            String id = entry.getAsString();
+            validateSubSessionId(id);
+            ids.add(id);
         }
         return ids;
     }
 
     /**
-     * Modify and save the list of saved sub-session IDs
+     * Modify and save the list of saved sub-session IDs while holding the pending account lock.
      *
      * @param update The change to make to the list
      * @return If the update changed the list
      */
-    private synchronized boolean updateSavedSubSessions(Predicate<Set<String>> update) {
+    private boolean updateSavedSubSessions(Predicate<Set<String>> update) throws IOException {
         Set<String> ids = savedSubSessions();
         if (!update.test(ids)) {
             return false;
         }
 
-        try {
-            storageManager().subSessions(Constants.GSON.toJson(ids));
-        } catch (JsonParseException | IOException e) {
-            coreLogger.error("Failed to update sub-session list", e);
-        }
+        storageManager().subSessions(SAVED_SESSIONS_GSON.toJson(ids));
         return true;
     }
 
@@ -556,7 +603,7 @@ public class SessionManager extends SessionManagerCore {
                 if (entry.getValue().isNew()) {
                     String id = entry.getKey();
                     logger.warn("Sub-session " + id + " didn't finish logging in, removing it");
-                    deleteSubSessionCache(id);
+                    deleteUnsavedSubSessionCache(id);
                 }
             }
         }
@@ -599,19 +646,25 @@ public class SessionManager extends SessionManagerCore {
      * @param id The ID of the sub-session to create
      */
     public void addSubSession(String id) {
-        // Make sure we don't already have that ID
-        if (subSessionManagers.containsKey(id)) {
-            coreLogger.error("Sub-session already exists with that ID");
-            return;
-        }
+        synchronized (pendingSubSessions) {
+            try {
+                validateSubSessionId(id);
+                if (subSessionManagers.containsKey(id)) {
+                    coreLogger.error("Sub-session already exists with that ID");
+                    return;
+                }
 
-        if (pendingSubSessions.containsKey(id)) {
-            coreLogger.error("Sub-session with that ID is already being created");
-            return;
-        }
+                if (pendingSubSessions.containsKey(id)) {
+                    coreLogger.error("Sub-session with that ID is already being created");
+                    return;
+                }
 
-        coreLogger.info("Starting login for sub-session " + id + "...");
-        startSubSession(id, true);
+                coreLogger.info("Starting login for sub-session " + id + "...");
+                startSubSession(id, true);
+            } catch (IOException e) {
+                coreLogger.error("Failed to open sub-session storage", e);
+            }
+        }
     }
 
     /**
@@ -621,34 +674,44 @@ public class SessionManager extends SessionManagerCore {
      * @param id The ID of the sub-session to remove
      */
     public void removeSubSession(String id) {
-        PendingLogin pendingLogin;
-        SubSessionManager subSessionManager;
-        synchronized (pendingSubSessions) {
-            pendingLogin = pendingSubSessions.remove(id);
-            subSessionManager = subSessionManagers.remove(id);
-        }
-
-        // Stop the login so it doesn't keep waiting for the user to sign in
-        if (pendingLogin != null) {
-            pendingLogin.login().cancel(true);
+        try {
+            validateSubSessionId(id);
+        } catch (IOException e) {
+            coreLogger.error("Failed to open sub-session storage", e);
+            return;
         }
 
         // Run off the calling thread as shutting down closes connections
         scheduledThreadPool.execute(() -> {
-            if (subSessionManager != null) {
-                subSessionManager.shutdown();
+            try {
+                PendingLogin pendingLogin;
+                SubSessionManager subSessionManager;
+                synchronized (pendingSubSessions) {
+                    // A failed read or save leaves the running account and its cache intact.
+                    boolean wasSaved = updateSavedSubSessions(ids -> ids.remove(id));
+                    pendingLogin = pendingSubSessions.remove(id);
+                    subSessionManager = subSessionManagers.remove(id);
+                    if (pendingLogin == null && subSessionManager == null && !wasSaved) {
+                        coreLogger.error("Sub-session does not exist with that ID");
+                        return;
+                    }
+                }
+
+                if (pendingLogin != null) {
+                    pendingLogin.login().cancel(true);
+                }
+                if (subSessionManager != null) {
+                    subSessionManager.shutdown();
+                }
+                synchronized (pendingSubSessions) {
+                    if (!pendingSubSessions.containsKey(id) && !subSessionManagers.containsKey(id)) {
+                        deleteSubSessionCache(id);
+                    }
+                }
+                coreLogger.info("Removed sub-session with ID " + id);
+            } catch (IOException | RuntimeException e) {
+                coreLogger.error("Failed to remove sub-session " + id, e);
             }
-
-            // Also check the saved list, as a sub-session that failed to log in won't be loaded
-            boolean wasSaved = updateSavedSubSessions(ids -> ids.remove(id));
-            if (pendingLogin == null && subSessionManager == null && !wasSaved) {
-                coreLogger.error("Sub-session does not exist with that ID");
-                return;
-            }
-
-            deleteSubSessionCache(id);
-
-            coreLogger.info("Removed sub-session with ID " + id);
         });
     }
 

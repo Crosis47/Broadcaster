@@ -5,6 +5,7 @@ import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.models.session.JoinSessionRequest;
 import com.rtm516.mcxboxbroadcast.core.nethernet.HttpRelaySignaling;
+import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import com.sun.net.httpserver.HttpServer;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -24,8 +25,10 @@ import org.cloudburstmc.netty.channel.nethernet.signaling.IceServerInfo;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import javax.net.ssl.SSLSession;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.SocketException;
@@ -36,6 +39,8 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.ClosedChannelException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -72,6 +77,43 @@ class SessionLifecycleTest {
         session.shutdown();
         session.relays.forEach(relay -> relay.socket.finishAndReleaseAll());
         clock.shutdownNow();
+    }
+
+    @Test
+    void failedOptionalShowcaseRunsAfterPublicationAndTransportRecreationSkipsIt(@TempDir Path directory) throws Exception {
+        var screenshot = Files.writeString(directory.resolve("screenshot.jpg"), "invalid image").toFile();
+        StorageManager storage = (StorageManager) Proxy.newProxyInstance(StorageManager.class.getClassLoader(),
+                new Class<?>[]{StorageManager.class}, (proxy, method, arguments) -> {
+                    assertEquals("screenshot", method.getName());
+                    return screenshot;
+                });
+        var worker = new TestClock();
+        var broadcast = new TestSession(worker, storage);
+        List<String> requests = new ArrayList<>();
+        broadcast.gallery = new GalleryManager(broadcast.log, () -> "123", () -> "test-token",
+                (request, limit, deadline) -> {
+                    assertEquals(1, broadcast.publications);
+                    requests.add(request.method());
+                    return new GalleryManager.Response(200,
+                            "{\"result\":{\"showcasedImages\":[]}}".getBytes(StandardCharsets.UTF_8));
+                });
+        try {
+            broadcast.createSession(true);
+            assertEquals("handle-1", broadcast.sessionInfo.getHandleId());
+            assertTrue(requests.isEmpty());
+            worker.advance(Duration.ZERO);
+            assertEquals(List.of("GET"), requests);
+            assertEquals("handle-1", broadcast.sessionInfo.getHandleId());
+            assertTrue(broadcast.currentRelay().isActive());
+            broadcast.createSession(false);
+            worker.advance(Duration.ZERO);
+            assertEquals("handle-2", broadcast.sessionInfo.getHandleId());
+            assertEquals(List.of("GET"), requests);
+        } finally {
+            broadcast.shutdown();
+            broadcast.relays.forEach(relay -> relay.socket.finishAndReleaseAll());
+            worker.shutdownNow();
+        }
     }
 
     @Test
@@ -481,15 +523,21 @@ class SessionLifecycleTest {
         Throwable relayFailure;
         Runnable onNextRelayConnect = () -> {};
         Runnable onNextWrite = () -> {};
+        GalleryManager gallery;
 
         TestSession(ScheduledThreadPoolExecutor worker) {
-            super(null, null, new TestLogger());
+            this(worker, null);
+        }
+
+        TestSession(ScheduledThreadPoolExecutor worker, StorageManager storage) {
+            super(storage, null, new TestLogger());
             this.log = (TestLogger) logger;
             this.worker = worker;
             this.sessionInfo = new ExpandedSessionInfo(null, getXuid(), new SessionInfo("Test", "World", 1, 10, "localhost", 19132));
         }
 
         TestRelay currentRelay() { return relays.getLast(); }
+        @Override public GalleryManager galleryManager() { return gallery == null ? super.galleryManager() : gallery; }
         @Override public ScheduledThreadPoolExecutor scheduledThread() { return worker; }
         @Override public String getXuid() { return "xuid"; }
         @Override public String getSessionId() { return sessionInfo.getSessionId(); }
