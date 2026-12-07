@@ -2,11 +2,13 @@ package com.rtm516.mcxboxbroadcast.bootstrap.standalone;
 
 import com.rtm516.mcxboxbroadcast.core.BuildData;
 import com.rtm516.mcxboxbroadcast.core.Logger;
+import com.rtm516.mcxboxbroadcast.core.SessionManager;
 import net.minecrell.terminalconsole.SimpleTerminalConsole;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.config.Configurator;
 
 import java.util.Arrays;
+import java.util.Locale;
 
 public class StandaloneLoggerImpl extends SimpleTerminalConsole implements Logger {
     private final org.slf4j.Logger logger;
@@ -70,39 +72,54 @@ public class StandaloneLoggerImpl extends SimpleTerminalConsole implements Logge
 
     @Override
     protected void runCommand(String command) {
-        String[] parts = command.split(" ");
+        String[] parts = command.strip().split("\\s+");
         int offset = parts[0].equalsIgnoreCase("mcxboxbroadcast") ? 1 : 0;
+        if (parts.length == offset || parts[offset].isEmpty()) {
+            return;
+        }
 
-        String commandNode = parts[offset].toLowerCase();
+        String commandNode = parts[offset].toLowerCase(Locale.ROOT);
         String[] args = Arrays.copyOfRange(parts, offset + 1, parts.length);
 
         try {
             switch (commandNode) {
-                case "stop", "exit" -> System.exit(0);
-                case "restart" -> StandaloneMain.restart();
+                case "stop", "exit" -> shutdown();
+                case "restart" -> {
+                    if (!StandaloneMain.restart()) {
+                        warn("MCXboxBroadcast has not finished configuring.");
+                    }
+                }
                 case "dumpsession" -> {
-                    info("Writing shareable session summaries to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
-                    StandaloneMain.sessionManager.dumpSession();
+                    SessionManager manager = readyManager();
+                    if (manager != null) {
+                        info("Writing shareable session summaries to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
+                        manager.dumpSession();
+                    }
                 }
                 case "accounts" -> {
-                    if (args.length == 0) {
+                    String action = args.length == 0 ? "" : args[0].toLowerCase(Locale.ROOT);
+                    if (action.isEmpty() || (("add".equals(action) || "remove".equals(action)) && args.length < 2)) {
                         warn("Usage:");
                         warn("accounts list");
                         warn("accounts add/remove <sub-session-id>");
                         return;
                     }
 
-                    switch (args[0].toLowerCase()) {
-                        case "list" -> StandaloneMain.sessionManager.listSessions();
-                        case "add" -> StandaloneMain.sessionManager.addSubSession(args[1]);
-                        case "remove" -> StandaloneMain.sessionManager.removeSubSession(args[1]);
+                    SessionManager manager = readyManager();
+                    if (manager == null) {
+                        return;
+                    }
+                    switch (action) {
+                        case "list" -> manager.listSessions();
+                        case "add" -> manager.addSubSession(args[1]);
+                        case "remove" -> manager.removeSubSession(args[1]);
                         default -> warn("Unknown accounts command: " + args[0]);
                     }
                 }
                 case "version" -> info("MCXboxBroadcast Standalone " + BuildData.VERSION);
                 case "help" -> {
                     info("Available commands:");
-                    info("exit - Exit the application");
+                    info("stop (exit) - Stop broadcasting and exit");
                     info("restart - Restart the application");
                     info("dumpsession - Write shareable session summaries");
                     info("accounts list - List sub-accounts");
@@ -117,8 +134,17 @@ public class StandaloneLoggerImpl extends SimpleTerminalConsole implements Logge
         }
     }
 
+    private SessionManager readyManager() {
+        SessionManager manager = StandaloneMain.readyManager();
+        if (manager == null) {
+            warn("The Xbox session is not ready.");
+        }
+        return manager;
+    }
+
     @Override
     protected void shutdown() {
-
+        StandaloneMain.stop();
+        System.exit(0);
     }
 }

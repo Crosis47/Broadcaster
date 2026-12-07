@@ -255,6 +255,10 @@ public class RtaWebsocketClient extends WebSocketClient {
                 connectionIdFuture.completeExceptionally(new SessionRateLimitException("RTA WebSocket upgrade", retryAfter));
                 return HandshakeState.NOT_MATCHED;
             }
+            if (status != 101) {
+                connectionIdFuture.completeExceptionally(new XboxResponse.StatusException(status));
+                return HandshakeState.NOT_MATCHED;
+            }
             return super.acceptHandshakeAsClient(request, response);
         }
     }

@@ -1,5 +1,6 @@
 package com.rtm516.mcxboxbroadcast.bootstrap.standalone;
 
+import com.rtm516.mcxboxbroadcast.core.BroadcastLifecycle;
 import com.rtm516.mcxboxbroadcast.core.BuildData;
 import com.rtm516.mcxboxbroadcast.core.Constants;
 import com.rtm516.mcxboxbroadcast.core.Logger;
@@ -7,11 +8,7 @@ import com.rtm516.mcxboxbroadcast.core.SessionInfo;
 import com.rtm516.mcxboxbroadcast.core.SessionManager;
 import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
-import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.notifications.SlackNotificationManager;
-import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
-import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
-import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
 import com.rtm516.mcxboxbroadcast.core.storage.FileStorageManager;
 import org.cloudburstmc.netty.channel.nethernet.signaling.PongData;
@@ -19,141 +16,104 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 public class StandaloneMain {
-    private static CoreConfig config;
-    private static StandaloneLoggerImpl logger;
-    private static SessionInfo sessionInfo;
-    private static NotificationManager notificationManager;
+    private static volatile BroadcastLifecycle lifecycle;
 
-    public static SessionManager sessionManager;
-
-    public static void main(String[] args) throws Exception {
-        logger = new StandaloneLoggerImpl(LoggerFactory.getLogger(StandaloneMain.class));
+    public static void main(String[] args) {
+        var logger = new StandaloneLoggerImpl(LoggerFactory.getLogger(StandaloneMain.class));
 
         logger.info("Starting MCXboxBroadcast Standalone " + BuildData.VERSION + " for Bedrock " + Constants.BEDROCK_CODEC.getMinecraftVersion() + " (" + Constants.BEDROCK_CODEC.getProtocolVersion() + ")");
 
-        String configFileName = "config.yml";
-        File configFile = new File(configFileName);
-
+        BroadcastLifecycle broadcast;
         try {
-            config = ConfigLoader.loadConfig(configFile, "Standalone");
-        } catch (IOException e) {
-            logger.error("Failed to load config", e);
+            CoreConfig config = ConfigLoader.loadConfig(new File("config.yml"), "Standalone");
+            logger.setDebug(config.debugMode());
+            SessionInfo details = new SessionInfo(config.session().sessionInfo());
+            String host = config.session().remoteAddress();
+            details.setIp("auto".equals(host) ? "127.0.0.1" : host);
+            details.setPort(ConfigLoader.resolveRemotePort(config.session().remotePort(), () -> 19132));
+            var notifications = new SlackNotificationManager(logger, config.notifications());
+            broadcast = new BroadcastLifecycle(config,
+                () -> new SessionManager(new FileStorageManager("./cache", "./screenshot.jpg"), notifications, logger),
+                details, generation -> {},
+                generation -> updateSessionInfo(generation, config.session()), true);
+        } catch (IOException | IllegalArgumentException e) {
+            logger.error("Failed to configure MCXboxBroadcast Standalone. " + e.getMessage());
             return;
         }
 
-        logger.setDebug(config.debugMode());
-
-        // TODO Support multiple notification types
-        notificationManager = new SlackNotificationManager(logger, config.notifications());
-
-        sessionManager = new SessionManager(new FileStorageManager("./cache", "./screenshot.jpg"), notificationManager, logger);
-        sessionManager.setSessionConfig(config.session());
-
-        sessionInfo = new SessionInfo(config.session().sessionInfo());
-
-        // Get the server to relay joins to
-        String ip = config.session().remoteAddress();
-        String port = config.session().remotePort();
-        sessionInfo.setIp(ip.equals("auto") ? "127.0.0.1" : ip);
-        sessionInfo.setPort(port.equals("auto") ? 19132 : Integer.parseInt(port));
-
-        // Sync the session info from the server if needed
-        updateSessionInfo(sessionInfo);
-
-        createSession();
-
+        lifecycle = broadcast;
+        Runtime.getRuntime().addShutdownHook(new Thread(StandaloneMain::stop, "MCXboxBroadcast Shutdown"));
+        broadcast.restart();
         logger.start();
     }
 
-    public static void restart() {
-        try {
-            sessionManager.shutdown();
+    static boolean restart() {
+        BroadcastLifecycle broadcast = lifecycle;
+        if (broadcast == null) {
+            return false;
+        }
+        broadcast.restart();
+        return true;
+    }
 
-            // Create a new session manager, but reuse the notification manager as config hasn't been reloaded
-            sessionManager = new SessionManager(new FileStorageManager("./cache", "./screenshot.jpg"), notificationManager, logger);
-            sessionManager.setSessionConfig(config.session());
-
-            createSession();
-        } catch (SessionCreationException | SessionUpdateException e) {
-            logger.error("Failed to restart session", e);
+    static void stop() {
+        BroadcastLifecycle broadcast = lifecycle;
+        if (broadcast != null) {
+            broadcast.stop();
         }
     }
 
-    private static void createSession() throws SessionCreationException, SessionUpdateException {
-        SessionManager manager = sessionManager;
-        var target = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
-        manager.logger().info("Using NetherNet HTTP(S) signaling at " + PingUtil.endpointAddress(target));
-        manager.restartCallback(StandaloneMain::restart);
-        boolean initialized;
-        try {
-            initialized = manager.init(sessionInfo, config.friendSync());
-        } catch (AuthenticationException e) {
-            manager.logger().error(e.getMessage());
-            manager.shutdown();
-            return;
-        }
-
-        // If the session failed to initialize, don't start the update loop
-        // We assume an error has already been logged
-        if (!initialized) {
-            return;
-        }
-
-        sessionManager.scheduledThread().scheduleWithFixedDelay(() -> {
-            updateSessionInfo(sessionInfo);
-
-            try {
-                // Update the session
-                sessionManager.updateSession(sessionInfo);
-                if (config.suppressSessionUpdateMessage()) {
-                    sessionManager.logger().debug("Updated session!");
-                } else {
-                    sessionManager.logger().info("Updated session!");
-                }
-            } catch (SessionUpdateException e) {
-                sessionManager.logger().error("Failed to update session", e);
-            }
-        }, config.session().updateInterval(), config.session().updateInterval(), TimeUnit.SECONDS);
+    static SessionManager readyManager() {
+        BroadcastLifecycle broadcast = lifecycle;
+        var generation = broadcast == null ? null : broadcast.current();
+        return generation == null ? null : generation.readyManager();
     }
 
-    private static void updateSessionInfo(SessionInfo sessionInfo) {
-        if (config.session().queryServer()) {
-            var addressToPing = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
-            try {
-                PongData pong = PingUtil.ping(addressToPing, 1500, TimeUnit.MILLISECONDS).get();
+    private static void updateSessionInfo(BroadcastLifecycle.Generation generation, CoreConfig.SessionConfig config) {
+        if (!config.queryServer()) {
+            return;
+        }
+        var target = generation.target();
+        try {
+            PongData pong = generation.probe(() -> PingUtil.ping(target, 1500, TimeUnit.MILLISECONDS)).get();
+            generation.updateDetails(details -> {
+                details.setHostName(pong.levelName());
+                details.setWorldName(pong.serverName());
+                details.setPlayers(pong.playerCount());
+                details.setMaxPlayers(pong.maxPlayerCount());
 
-                // Update the session information
-                sessionInfo.setHostName(pong.levelName());
-                sessionInfo.setWorldName(pong.serverName());
-                sessionInfo.setPlayers(pong.playerCount());
-                sessionInfo.setMaxPlayers(pong.maxPlayerCount());
-
-                // The game type ids match the order of the game modes
-                CoreConfig.SessionConfig.SessionInfo.GameMode[] gameModes = CoreConfig.SessionConfig.SessionInfo.GameMode.values();
+                // The game type IDs match the order of the game modes.
+                var gameModes = CoreConfig.SessionConfig.SessionInfo.GameMode.values();
                 if (pong.gameType() >= 0 && pong.gameType() < gameModes.length) {
-                    sessionInfo.setGameMode(gameModes[pong.gameType()]);
+                    details.setGameMode(gameModes[pong.gameType()]);
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } catch (ExecutionException e) {
-                Logger sessionLogger = sessionManager.logger();
-                boolean useConfig = config.session().configFallback();
+            });
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (CancellationException ignored) {
+            // This generation was stopped while waiting for status.
+        } catch (ExecutionException e) {
+            boolean useConfig = config.configFallback();
+            generation.ifActive(() -> {
+                Logger sessionLogger = generation.logger();
                 String fallback = useConfig ? " Using configured session information." : " Keeping the current session information.";
-                sessionLogger.warn(PingUtil.describeProbeFailure(addressToPing, e) + fallback);
+                sessionLogger.warn(PingUtil.describeProbeFailure(target, e) + fallback);
                 sessionLogger.debug(sessionLogger.getStackTrace(e));
-
-                if (useConfig) {
-                    sessionInfo.setHostName(config.session().sessionInfo().hostName());
-                    sessionInfo.setWorldName(config.session().sessionInfo().worldName());
-                    sessionInfo.setPlayers(config.session().sessionInfo().players());
-                    sessionInfo.setMaxPlayers(config.session().sessionInfo().maxPlayers());
-                    sessionInfo.setGameMode(config.session().sessionInfo().gameMode());
-                }
+            });
+            if (useConfig) {
+                var saved = config.sessionInfo();
+                generation.updateDetails(details -> {
+                    details.setHostName(saved.hostName());
+                    details.setWorldName(saved.worldName());
+                    details.setPlayers(saved.players());
+                    details.setMaxPlayers(saved.maxPlayers());
+                    details.setGameMode(saved.gameMode());
+                });
             }
         }
     }

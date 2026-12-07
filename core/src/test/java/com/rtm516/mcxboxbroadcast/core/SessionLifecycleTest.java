@@ -1,6 +1,9 @@
 package com.rtm516.mcxboxbroadcast.core;
 
 import com.google.gson.JsonParser;
+import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
+import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AgeVerificationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
@@ -127,6 +130,111 @@ class SessionLifecycleTest {
     }
 
     @Test
+    void initialTransportAndPublicationRetryOnOneManagerAndSkippedTicksStayQuiet(@TempDir Path directory) throws Exception {
+        var config = ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone");
+        var manager = new TestBootstrapManager();
+        manager.failures.add(new SessionCreationException("Relay unavailable", new ClosedChannelException()));
+        manager.failures.add(new SessionRateLimitException("Xbox activity handle creation", "25"));
+        manager.failures.add(new SessionCreationException("Xbox activity handle unavailable", new XboxResponse.StatusException(503)));
+        var lifecycle = new BroadcastLifecycle(config, () -> manager,
+            new SessionInfo("Host", "World", 1, 10, "localhost", 19132), generation -> {}, generation -> {}, true);
+        try {
+            lifecycle.restart();
+            assertNull(lifecycle.current().readyManager());
+            manager.clock.advance(Duration.ZERO);
+            assertEquals(1, manager.attempts);
+            manager.clock.advance(manager.clock.nextDelay());
+            assertEquals(2, manager.attempts);
+            assertEquals(Duration.ofSeconds(25), manager.clock.nextDelay());
+            manager.clock.advance(Duration.ofSeconds(24));
+            assertNull(lifecycle.current().readyManager());
+            manager.clock.advance(Duration.ofSeconds(1));
+            assertEquals(3, manager.attempts);
+            assertNull(lifecycle.current().readyManager());
+            manager.clock.advance(manager.clock.nextDelay());
+            assertEquals(4, manager.attempts);
+            assertSame(manager, lifecycle.current().readyManager());
+
+            manager.clock.periodic.run();
+            assertEquals(0, manager.writes);
+            assertFalse(manager.log.messages.contains("Updated session!"));
+            manager.writable = true;
+            manager.clock.periodic.run();
+            assertEquals(1, manager.writes);
+            assertTrue(manager.log.messages.contains("Updated session!"));
+        } finally {
+            lifecycle.stop();
+        }
+    }
+
+    @Test
+    void restartCancelsOwnedProbesAndOldCallbacksCannotTouchTheReplacement(@TempDir Path directory) throws Exception {
+        var config = ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone");
+        var old = new TestBootstrapManager();
+        var next = new TestBootstrapManager();
+        var managers = new ArrayDeque<>(List.of(old, next));
+        var lateProbe = new CompletableFuture<String>();
+        var lifecycle = new BroadcastLifecycle(config, managers::removeFirst,
+            new SessionInfo("Initial host", "Initial world", 1, 10, "localhost", 19132), generation -> {
+                if (!lateProbe.isDone()) {
+                    generation.probe(() -> lateProbe).thenAccept(host -> generation.updateDetails(details -> details.setHostName(host)));
+                }
+            }, generation -> {}, false);
+        try {
+            lifecycle.restart();
+            var retired = lifecycle.current();
+            old.clock.advance(Duration.ZERO);
+            retired.updateDetails(details -> {
+                details.setHostName("Last known host");
+                details.setWorldName("Last known world");
+                details.setPlayers(5);
+            });
+            lifecycle.restart();
+            assertTrue(old.isStopped());
+            assertTrue(lateProbe.isCancelled());
+            old.restart();
+            old.clock.periodic.run();
+            assertEquals(0, old.writes);
+            retired.updateDetails(details -> details.setHostName("Stale ping"));
+            retired.ifActive(() -> fail("Retired diagnostics ran"));
+
+            next.clock.advance(Duration.ZERO);
+            assertSame(next, lifecycle.current().readyManager());
+            assertEquals("Last known host", next.sessionInfo().getHostName());
+            assertEquals("Last known world", next.sessionInfo().getWorldName());
+            assertEquals(5, next.sessionInfo().getPlayers());
+            assertEquals(1, next.attempts);
+        } finally {
+            lifecycle.stop();
+        }
+        assertTrue(next.isStopped());
+        assertNull(lifecycle.current());
+        next.restart();
+        assertNull(lifecycle.current());
+    }
+
+    @Test
+    void terminalAuthenticationFailureClosesStartupWithoutRetry(@TempDir Path directory) throws Exception {
+        var config = ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone");
+        var manager = new TestBootstrapManager();
+        manager.failures.add(new AgeVerificationException("Complete Xbox age verification before retrying.", null));
+        var lifecycle = new BroadcastLifecycle(config, () -> manager,
+            new SessionInfo("Host", "World", 1, 10, "localhost", 19132), generation -> {}, generation -> {}, false);
+        try {
+            lifecycle.restart();
+            manager.clock.advance(Duration.ZERO);
+            assertTrue(manager.isStopped());
+            assertNull(lifecycle.current().readyManager());
+            assertTrue(manager.log.messages.stream().anyMatch(message -> message.contains("Complete Xbox age verification")));
+            assertNull(manager.clock.periodic);
+            manager.clock.advance(Duration.ofMinutes(10));
+            assertEquals(1, manager.attempts);
+        } finally {
+            lifecycle.stop();
+        }
+    }
+
+    @Test
     void emptyHostNameUsesGamertagOnlyAfterAuthentication() throws Exception {
         SessionInfo info = new SessionInfo("", "", 1, 10, "localhost", 19132);
         SessionManager manager = new SessionManager(null, null, new TestLogger()) {
@@ -157,6 +265,49 @@ class SessionLifecycleTest {
             assertEquals("", info.getHostName(), "The supplied MOTD remains independent of the fallback");
         } finally {
             manager.shutdown();
+        }
+    }
+
+    private static final class TestBootstrapManager extends SessionManager {
+        final TestLogger log = (TestLogger) logger();
+        final TestClock clock = new TestClock();
+        final ArrayDeque<Exception> failures = new ArrayDeque<>();
+        int attempts;
+        int writes;
+        boolean writable;
+
+        TestBootstrapManager() {
+            super(null, null, new TestLogger());
+        }
+
+        @Override
+        public boolean init(SessionInfo details, CoreConfig.FriendSyncConfig friendSync)
+                throws SessionCreationException, SessionUpdateException {
+            attempts++;
+            Exception failure = failures.pollFirst();
+            if (failure instanceof SessionCreationException creation) {
+                throw creation;
+            }
+            if (failure instanceof SessionUpdateException update) {
+                throw update;
+            }
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            assertNull(failure);
+            sessionInfo = new ExpandedSessionInfo("", "", details);
+            initialized = true;
+            return true;
+        }
+
+        @Override public ScheduledThreadPoolExecutor scheduledThread() { return clock; }
+        @Override protected boolean checkConnection() { return writable; }
+        @Override protected void writeSession() { writes++; }
+
+        @Override
+        public void shutdown() {
+            super.shutdown();
+            clock.shutdownNow();
         }
     }
 
@@ -1053,6 +1204,7 @@ class SessionLifecycleTest {
             .thenComparingLong(task -> task.sequence));
         long now;
         long sequence;
+        Runnable periodic;
 
         TestClock() { super(1); }
 
@@ -1063,6 +1215,12 @@ class SessionLifecycleTest {
             var task = new TestTask(runnable, now + unit.toNanos(delay), sequence++);
             tasks.add(task);
             return task;
+        }
+
+        @Override
+        public ScheduledFuture<?> scheduleWithFixedDelay(Runnable command, long initialDelay, long delay, TimeUnit unit) {
+            periodic = command;
+            return schedule(command, initialDelay, unit);
         }
 
         Duration nextDelay() {

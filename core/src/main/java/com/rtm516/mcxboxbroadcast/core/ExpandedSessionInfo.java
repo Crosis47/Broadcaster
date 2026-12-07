@@ -25,6 +25,10 @@ public class ExpandedSessionInfo extends SessionInfo {
         this.deviceId = UUID.randomUUID().toString();
         this.pmsgId = null;
 
+        setServerDetails(sessionInfo);
+    }
+
+    void setServerDetails(SessionInfo sessionInfo) {
         setHostName(sessionInfo.getHostName());
         setWorldName(sessionInfo.getWorldName());
         setPlayers(sessionInfo.getPlayers());
@@ -35,13 +39,13 @@ public class ExpandedSessionInfo extends SessionInfo {
     }
 
     public void updateSessionInfo(SessionInfo sessionInfo) {
-        setHostName(sessionInfo.getHostName().isEmpty() ? "MCXboxBroadcast" : sessionInfo.getHostName());
-        setWorldName(sessionInfo.getWorldName().isEmpty() ? getHostName() : sessionInfo.getWorldName());
-        setPlayers(sessionInfo.getPlayers());
-        setMaxPlayers(sessionInfo.getMaxPlayers());
-        setIp(sessionInfo.getIp());
-        setPort(sessionInfo.getPort());
-        setGameMode(sessionInfo.getGameMode());
+        setServerDetails(sessionInfo);
+        if (getHostName().isEmpty()) {
+            setHostName("MCXboxBroadcast");
+        }
+        if (getWorldName().isEmpty()) {
+            setWorldName(getHostName());
+        }
     }
 
     public String getConnectionId() {

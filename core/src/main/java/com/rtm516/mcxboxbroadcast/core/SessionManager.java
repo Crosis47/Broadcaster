@@ -124,14 +124,18 @@ public class SessionManager extends SessionManagerCore {
      * @throws SessionUpdateException   If the session data couldn't be set due to some issue
      */
     public boolean init(SessionInfo sessionInfo, CoreConfig.FriendSyncConfig friendSyncConfig) throws SessionCreationException, SessionUpdateException {
-        // Set the internal session information based on the session info
-        this.sessionInfo = new ExpandedSessionInfo("", "", sessionInfo);
+        // Keep the session ID if the initial PUT succeeded but handle publication must retry.
+        if (this.sessionInfo == null) {
+            this.sessionInfo = new ExpandedSessionInfo("", "", sessionInfo);
+        } else if (!initialized) {
+            this.sessionInfo.setServerDetails(sessionInfo);
+        }
 
         super.init();
 
         // If we failed to initialize, don't continue with the rest of the setup
-        if (!this.initialized) {
-            return this.initialized;
+        if (!initialized || isStopped()) {
+            return false;
         }
 
         // Set up the auto friend sync
@@ -426,13 +430,25 @@ public class SessionManager extends SessionManagerCore {
      * @param sessionInfo The information to update the session with
      * @throws SessionUpdateException If the update failed
      */
-    public synchronized void updateSession(SessionInfo sessionInfo) throws SessionUpdateException {
+    public void updateSession(SessionInfo sessionInfo) throws SessionUpdateException {
+        tryUpdateSession(sessionInfo);
+    }
+
+    /** Returns whether Xbox acknowledged a write. Recovery and cooldown can skip a scheduled write. */
+    public synchronized boolean tryUpdateSession(SessionInfo sessionInfo) throws SessionUpdateException {
+        if (this.sessionInfo == null || isStopped()) {
+            return false;
+        }
         if (initialized && sessionInfo.getHostName().isEmpty()) {
             sessionInfo = sessionInfo.copy();
             sessionInfo.setHostName(getGamertag());
         }
         this.sessionInfo.updateSessionInfo(sessionInfo);
-        updateSession();
+        if (!checkConnection()) {
+            return false;
+        }
+        writeSession();
+        return true;
     }
 
     @Override
@@ -519,12 +535,6 @@ public class SessionManager extends SessionManagerCore {
             return true;
         } catch (NumberFormatException e) {
             return false;
-        }
-    }
-
-    private void updateSession() throws SessionUpdateException {
-        if (checkConnection()) {
-            writeSession();
         }
     }
 

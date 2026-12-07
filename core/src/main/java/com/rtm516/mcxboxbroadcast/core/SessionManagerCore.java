@@ -3,6 +3,7 @@ package com.rtm516.mcxboxbroadcast.core;
 import com.github.mizosoft.methanol.Methanol;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
@@ -187,13 +188,20 @@ public abstract class SessionManagerCore {
      * @throws SessionUpdateException   If the session data couldn't be set due to some issue
      */
     public void init() throws SessionCreationException, SessionUpdateException {
+        ensureSessionApiReady();
         if (this.initialized) {
             throw new SessionCreationException("Already initialized!");
         }
 
         logger.info("Starting SessionManager...");
 
-        getAuthManager();
+        try {
+            getAuthManager();
+        } catch (AuthenticationException e) {
+            checkAuthFailure(e, "Xbox sign-in");
+            throw e;
+        }
+        ensureRunning();
 
         logger.info("Successfully authenticated as " + getGamertag() + " (" + getXuid() + "). Friends: " + friendCount());
 
@@ -207,6 +215,7 @@ public abstract class SessionManagerCore {
         }
 
         checkPrivacySettings();
+        ensureRunning();
 
         if (handleFriendship()) {
             logger.info("Waiting for friendship to be processed...");
@@ -231,6 +240,7 @@ public abstract class SessionManagerCore {
             try {
                 createSession(true);
                 updatePresence();
+                ensureRunning();
             } catch (SessionCreationException | SessionUpdateException | RuntimeException e) {
                 closeRtaWebsocket();
                 shutdownNetherNet();
@@ -301,7 +311,7 @@ public abstract class SessionManagerCore {
         ensureRunning();
         publishSession();
         if (sessionInfo != null && !connectionsHealthy()) {
-            throw new SessionCreationException("A session WebSocket closed during publication");
+            throw new SessionCreationException("A session WebSocket closed during publication", new ClosedChannelException());
         }
 
         ensureRunning();
@@ -399,7 +409,8 @@ public abstract class SessionManagerCore {
         lastSessionResponse = Constants.GSON.toJson(Map.of("status", status, "handleConfirmed", false));
         checkSessionApiRateLimit(createHandleResponse, "Xbox activity handle creation");
         if (status != 200 && status != 201) {
-            throw new SessionCreationException("Unable to create Xbox activity handle, got status " + status);
+            throw new SessionCreationException("Unable to create Xbox activity handle, got status " + status,
+                new XboxResponse.StatusException(status));
         }
 
         String id;
@@ -449,7 +460,8 @@ public abstract class SessionManagerCore {
         HttpResponse<String> response = putSession(url, data);
         int status = response.statusCode();
         if (status != 200 && status != 201) {
-            throw new SessionUpdateException("Unable to update Xbox session, got status " + status);
+            throw new SessionUpdateException("Unable to update Xbox session, got status " + status,
+                new XboxResponse.StatusException(status));
         }
         return response.body();
     }
@@ -641,7 +653,11 @@ public abstract class SessionManagerCore {
     }
 
     private Duration recoveryDelay() {
-        long base = Math.min(1_000L << Math.min(recoveryAttempts, 6), MAX_RECOVERY_DELAY_MILLIS);
+        return recoveryDelay(recoveryAttempts);
+    }
+
+    static Duration recoveryDelay(int attempts) {
+        long base = Math.min(1_000L << Math.min(attempts, 6), MAX_RECOVERY_DELAY_MILLIS);
         long minimum = base == MAX_RECOVERY_DELAY_MILLIS ? base * 3 / 4 : base;
         long maximum = Math.min(base + base / 4, MAX_RECOVERY_DELAY_MILLIS);
         return Duration.ofMillis(ThreadLocalRandom.current().nextLong(minimum, maximum + 1));
@@ -768,11 +784,11 @@ public abstract class SessionManagerCore {
         return first.compareTo(second) >= 0 ? first : second;
     }
 
-    private static long retrySeconds(Duration delay) {
+    static long retrySeconds(Duration delay) {
         return delay.toSeconds() + (delay.getNano() > 0 ? 1 : 0);
     }
 
-    private static long delayNanos(Duration delay) {
+    static long delayNanos(Duration delay) {
         // Keep deadlines within the range where subtraction remains safe even if nanoTime wraps.
         Duration maximum = Duration.ofNanos(Long.MAX_VALUE / 2);
         return delay.compareTo(maximum) > 0 ? maximum.toNanos() : delay.toNanos();
@@ -924,6 +940,10 @@ public abstract class SessionManagerCore {
         }
     }
 
+    final boolean isStopped() {
+        return stopped;
+    }
+
     /**
      * Open and subscribe a new RTA WebSocket before using its connection ID in a session write.
      */
@@ -953,7 +973,7 @@ public abstract class SessionManagerCore {
         }
         if (!websocket.isOpen()) {
             websocket.retire();
-            throw new SessionCreationException("RTA WebSocket closed after receiving its connection ID");
+            throw new SessionCreationException("RTA WebSocket closed after receiving its connection ID", new ClosedChannelException());
         }
         return websocket;
     }
@@ -999,7 +1019,7 @@ public abstract class SessionManagerCore {
                     Map.of("properties", Map.of("custom", Map.of("SupportedConnections", List.of(connection)))));
             }
             if (!replacement.isActive()) {
-                throw new SessionCreationException("NetherNet signaling closed during setup");
+                throw new SessionCreationException("NetherNet signaling closed during setup", new ClosedChannelException());
             }
             sessionInfo.setPmsgId(pmsgId);
             signaling = replacement;
@@ -1020,7 +1040,9 @@ public abstract class SessionManagerCore {
                 var response = handshake.response();
                 String retryAfter = response.headers().get("Retry-After");
                 if (isRateLimited(response.status().code(), retryAfter)) {
-                    throw new SessionRateLimitException("NetherNet WebSocket upgrade", retryAfter);
+                    SessionRateLimitException limited = new SessionRateLimitException("NetherNet WebSocket upgrade", retryAfter);
+                    recordSessionApiLimit(limited);
+                    throw limited;
                 }
             }
             throw new SessionCreationException("Unable to start NetherNet signaling", cause);
@@ -1070,6 +1092,7 @@ public abstract class SessionManagerCore {
         }
         synchronized (this) {
             initialized = false;
+            authManager.setOnDeviceTokenRefreshCallback(null);
             if (showcaseTask != null) {
                 showcaseTask.cancel(true);
             }

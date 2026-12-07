@@ -29,6 +29,12 @@ testing {
     }
 }
 
+tasks.test {
+    // The plain HTTP fixtures must close the initial TLS request promptly so AUTO can fall back.
+    systemProperty("sun.net.httpserver.maxReqTime", "1")
+    systemProperty("sun.net.httpserver.timerMillis", "100")
+}
+
 sourceSets {
     main {
         blossom {

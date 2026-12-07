@@ -12,6 +12,19 @@ final class XboxResponse {
     private XboxResponse() {
     }
 
+    static final class StatusException extends Exception {
+        private final int status;
+
+        StatusException(int status) {
+            super("HTTP " + status);
+            this.status = status;
+        }
+
+        int status() {
+            return status;
+        }
+    }
+
     static String string(JsonElement value) {
         return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
             ? value.getAsString() : null;

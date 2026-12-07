@@ -1,19 +1,79 @@
 package com.rtm516.mcxboxbroadcast.core.ping;
 
+import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 
+import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PingUtilTest {
+    @Test
+    void usesCustomTcpSignalingPortWithSeparateUdpListener() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/join", exchange -> {
+            try (exchange) {
+                byte[] response = "{\"name\":\"TCP status\",\"players\":4,\"maxPlayers\":12}"
+                    .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        server.start();
+        try (var reserved = new DatagramSocket(server.getAddress());
+             var bedrock = new DatagramSocket(new InetSocketAddress("127.0.0.1", 0))) {
+            int port = ConfigLoader.resolveRemotePort(Integer.toString(server.getAddress().getPort()), bedrock::getLocalPort);
+            assertNotEquals(bedrock.getLocalPort(), port);
+            var target = PingUtil.signalingAddress("127.0.0.1", port);
+            var pong = PingUtil.ping(target, 10, TimeUnit.SECONDS).get();
+            assertEquals(4, pong.playerCount());
+            assertEquals(12, pong.maxPlayerCount());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void cancelledStatusCannotCompleteWithALateReply() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var requested = new CountDownLatch(1);
+        var reply = new CountDownLatch(1);
+        server.createContext("/v1/join", exchange -> {
+            try (exchange) {
+                requested.countDown();
+                if (reply.await(10, TimeUnit.SECONDS)) {
+                    exchange.sendResponseHeaders(200, -1);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        server.start();
+        try {
+            var status = PingUtil.ping(server.getAddress(), 10, TimeUnit.SECONDS);
+            assertTrue(requested.await(5, TimeUnit.SECONDS), "The TCP request should be in flight");
+            assertTrue(status.cancel(true));
+            reply.countDown();
+            assertThrows(CancellationException.class, status::join);
+        } finally {
+            reply.countDown();
+            server.stop(0);
+        }
+    }
+
     @Test
     void emptyStatusResponseStillMeansSignalingIsReachable() throws Exception {
         HttpServer server = startEndpoint(200);

@@ -1,5 +1,6 @@
 package com.rtm516.mcxboxbroadcast.bootstrap.geyser;
 
+import com.rtm516.mcxboxbroadcast.core.BroadcastLifecycle;
 import com.rtm516.mcxboxbroadcast.core.BuildData;
 import com.rtm516.mcxboxbroadcast.core.Constants;
 import com.rtm516.mcxboxbroadcast.core.Logger;
@@ -7,11 +8,7 @@ import com.rtm516.mcxboxbroadcast.core.SessionInfo;
 import com.rtm516.mcxboxbroadcast.core.SessionManager;
 import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
-import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.notifications.SlackNotificationManager;
-import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
-import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
-import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
 import com.rtm516.mcxboxbroadcast.core.storage.FileStorageManager;
 import org.geysermc.event.subscribe.Subscribe;
@@ -26,16 +23,12 @@ import org.geysermc.geyser.api.extension.Extension;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.http.HttpTimeoutException;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 public class MCXboxBroadcastExtension implements Extension {
-    Logger logger;
-    NotificationManager notificationManager;
-    SessionManager sessionManager;
-    SessionInfo sessionInfo;
-    CoreConfig config;
+    private volatile BroadcastLifecycle lifecycle;
+    private boolean shuttingDown;
 
     @Subscribe
     public void onCommandDefine(GeyserDefineCommandsEvent event) {
@@ -49,7 +42,12 @@ public class MCXboxBroadcastExtension implements Extension {
                     return;
                 }
 
-                restart();
+                BroadcastLifecycle broadcast = lifecycle;
+                if (broadcast == null) {
+                    source.sendMessage("MCXboxBroadcast has not finished configuring.");
+                    return;
+                }
+                broadcast.restart();
             })
             .build());
 
@@ -63,9 +61,11 @@ public class MCXboxBroadcastExtension implements Extension {
                     return;
                 }
 
-                logger.info("Writing shareable session summaries to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
-
-                sessionManager.dumpSession();
+                SessionManager manager = readyManager(source);
+                if (manager != null) {
+                    manager.logger().info("Writing shareable session summaries to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
+                    manager.dumpSession();
+                }
             })
             .build());
 
@@ -81,7 +81,10 @@ public class MCXboxBroadcastExtension implements Extension {
 
                 if (args.length < 2) {
                     if (args.length == 1 && args[0].equalsIgnoreCase("list")) {
-                        sessionManager.listSessions();
+                        SessionManager manager = readyManager(source);
+                        if (manager != null) {
+                            manager.listSessions();
+                        }
                         return;
                     }
 
@@ -91,12 +94,16 @@ public class MCXboxBroadcastExtension implements Extension {
                     return;
                 }
 
-                switch (args[0].toLowerCase()) {
+                SessionManager manager = readyManager(source);
+                if (manager == null) {
+                    return;
+                }
+                switch (args[0].toLowerCase(Locale.ROOT)) {
                     case "add":
-                        sessionManager.addSubSession(args[1]);
+                        manager.addSubSession(args[1]);
                         break;
                     case "remove":
-                        sessionManager.removeSubSession(args[1]);
+                        manager.removeSubSession(args[1]);
                         break;
                     default:
                         source.sendMessage("Unknown accounts command: " + args[0]);
@@ -114,20 +121,22 @@ public class MCXboxBroadcastExtension implements Extension {
             .build());
     }
 
-    private void restart() {
-        sessionManager.shutdown();
-
-        // Create a new session manager, but reuse the notification manager as config hasn't been reloaded
-        sessionManager = new SessionManager(new FileStorageManager(this.dataFolder().toString(), this.dataFolder().resolve("screenshot.jpg").toString()), notificationManager, logger);
-        sessionManager.setSessionConfig(config.session());
-
-        // Pull onto another thread so we don't hang the main thread
-        sessionManager.scheduledThread().execute(this::createSession);
+    private SessionManager readyManager(CommandSource source) {
+        BroadcastLifecycle broadcast = lifecycle;
+        var generation = broadcast == null ? null : broadcast.current();
+        SessionManager manager = generation == null ? null : generation.readyManager();
+        if (manager == null) {
+            source.sendMessage("The Xbox session is not ready.");
+        }
+        return manager;
     }
 
     @Subscribe
-    public void onPostInitialize(GeyserPostInitializeEvent event) {
-        logger = new ExtensionLoggerImpl(this.logger());
+    public synchronized void onPostInitialize(GeyserPostInitializeEvent event) {
+        if (shuttingDown || lifecycle != null) {
+            return;
+        }
+        Logger logger = new ExtensionLoggerImpl(this.logger());
 
         logger.info("Starting MCXboxBroadcast Extension " + BuildData.VERSION + " for Bedrock " + Constants.BEDROCK_CODEC.getMinecraftVersion() + " (" + Constants.BEDROCK_CODEC.getProtocolVersion() + ")");
 
@@ -144,129 +153,70 @@ public class MCXboxBroadcastExtension implements Extension {
         }
 
         try {
-            config = ConfigLoader.loadConfig(configFile, "Extension");
-        } catch (IOException e) {
-            logger.error("Failed to load config, extension will not start!", e);
-            this.disable();
-            return;
-        }
-
-        // TODO Support multiple notification types
-        notificationManager = new SlackNotificationManager(logger, config.notifications());
-
-        // Create the session manager
-        sessionManager = new SessionManager(new FileStorageManager(this.dataFolder().toString(), this.dataFolder().resolve("screenshot.jpg").toString()), notificationManager, logger);
-        sessionManager.setSessionConfig(config.session());
-
-        // Pull onto another thread so we don't hang the main thread
-        sessionManager.scheduledThread().execute(() -> {
-            // Get the server address to relay joins to
-            String ip = config.session().remoteAddress();
-            if (ip.equals("auto")) {
-                ip = this.geyserApi().bedrockListener().address();
-
-                // We can't connect to a wildcard address, so use the local one
-                if (ip.isEmpty() || ip.equals("0.0.0.0") || ip.equals("::")) {
-                    ip = "127.0.0.1";
+            CoreConfig config = ConfigLoader.loadConfig(configFile, "Extension");
+            var listener = this.geyserApi().bedrockListener();
+            var geyserConfig = GeyserImpl.getInstance().config();
+            String host = config.session().remoteAddress();
+            if ("auto".equals(host)) {
+                host = listener.address();
+                if (host.isEmpty() || host.equals("0.0.0.0") || host.equals("::")) {
+                    host = "127.0.0.1";
                 }
             }
-
-            // Geyser can serve HTTP signaling on a separate TCP port.
-            var geyserConfig = GeyserImpl.getInstance().config();
-            int port = geyserConfig.bedrock().signaling().port();
-            if (port <= 0) {
-                port = this.geyserApi().bedrockListener().port();
-            }
-            if (!config.session().remotePort().equals("auto")) {
-                port = Integer.parseInt(config.session().remotePort());
-            }
-
-            // Create the session information based on the Geyser config
-            sessionInfo = new SessionInfo();
-            sessionInfo.setHostName(this.geyserApi().bedrockListener().secondaryMotd());
-            sessionInfo.setWorldName(this.geyserApi().bedrockListener().primaryMotd());
-            sessionInfo.setPlayers(this.geyserApi().onlineConnections().size());
-            sessionInfo.setMaxPlayers(geyserConfig.motd().maxPlayers()); // TODO Find API equivalent
-
-            sessionInfo.setIp(ip);
-            sessionInfo.setPort(port);
-
-            createSession();
-        });
+            int port = ConfigLoader.resolveRemotePort(config.session().remotePort(), () -> {
+                int signalingPort = geyserConfig.bedrock().signaling().port();
+                return signalingPort > 0 ? signalingPort : listener.port();
+            });
+            SessionInfo details = new SessionInfo(
+                listener.secondaryMotd(), listener.primaryMotd(), this.geyserApi().onlineConnections().size(),
+                geyserConfig.motd().maxPlayers(), host, port);
+            var notifications = new SlackNotificationManager(logger, config.notifications());
+            var broadcast = new BroadcastLifecycle(config,
+                () -> new SessionManager(new FileStorageManager(dataFolder().toString(),
+                    dataFolder().resolve("screenshot.jpg").toString()), notifications, logger),
+                details, this::probeSignaling, generation -> {}, false);
+            broadcast.restart();
+            lifecycle = broadcast;
+        } catch (IOException | IllegalArgumentException e) {
+            logger.error("Failed to configure MCXboxBroadcast Extension. " + e.getMessage());
+            this.disable();
+        }
     }
 
     @Subscribe
-    public void onShutdown(GeyserShutdownEvent event) {
-        SessionManager manager = sessionManager;
-        if (manager != null) {
-            manager.shutdown();
+    public synchronized void onShutdown(GeyserShutdownEvent event) {
+        shuttingDown = true;
+        if (lifecycle != null) {
+            lifecycle.stop();
+            lifecycle = null;
         }
     }
 
     @Subscribe
     public void onBedrockPing(GeyserBedrockPingEvent event) {
-        if (sessionInfo == null) {
-            return;
+        BroadcastLifecycle broadcast = lifecycle;
+        var generation = broadcast == null ? null : broadcast.current();
+        if (generation != null) {
+            generation.updateDetails(details -> {
+                details.setHostName(event.secondaryMotd());
+                details.setWorldName(event.primaryMotd());
+                details.setPlayers(event.playerCount());
+                details.setMaxPlayers(event.maxPlayerCount());
+            });
         }
-
-        // Allows support for motd and player count passthrough
-        sessionInfo.setHostName(event.secondaryMotd());
-        sessionInfo.setWorldName(event.primaryMotd());
-
-        sessionInfo.setPlayers(event.playerCount());
-        sessionInfo.setMaxPlayers(event.maxPlayerCount());
     }
 
-
-    private void createSession() {
-        SessionManager manager = sessionManager;
-        var target = InetSocketAddress.createUnresolved(sessionInfo.getIp(), sessionInfo.getPort());
-        Logger sessionLogger = manager.logger();
-        sessionLogger.info("Using NetherNet HTTP(S) signaling at " + PingUtil.endpointAddress(target));
-        PingUtil.probe(target, 10, TimeUnit.SECONDS).whenComplete((probe, error) -> {
+    private void probeSignaling(BroadcastLifecycle.Generation generation) {
+        var target = generation.target();
+        generation.probe(() -> PingUtil.probe(target, 10, TimeUnit.SECONDS)).whenComplete((probe, error) -> {
             if (error != null) {
-                sessionLogger.warn(PingUtil.describeProbeFailure(target, error)
-                    + " For a local target, check Geyser's built-in signaling startup log.");
-                sessionLogger.debug(sessionLogger.getStackTrace(error));
+                generation.ifActive(() -> {
+                    Logger sessionLogger = generation.logger();
+                    sessionLogger.warn(PingUtil.describeProbeFailure(target, error)
+                        + " For a local target, check Geyser's built-in signaling startup log.");
+                    sessionLogger.debug(sessionLogger.getStackTrace(error));
+                });
             }
         });
-
-        // Create the Xbox session
-        manager.restartCallback(this::restart);
-        try {
-            boolean initialized = manager.init(sessionInfo, config.friendSync());
-            if (!initialized) {
-                // We assume an error has already been logged
-                this.setEnabled(false);
-                return;
-            }
-        } catch (AuthenticationException e) {
-            sessionLogger.error(e.getMessage());
-            manager.shutdown();
-            if (sessionManager == manager) {
-                this.setEnabled(false);
-            }
-            return;
-        } catch (SessionCreationException | SessionUpdateException e) {
-            sessionManager.logger().error("Failed to create xbox session!", e);
-            return;
-        }
-
-        // Start the update timer
-        sessionManager.scheduledThread().scheduleWithFixedDelay(this::tick, config.session().updateInterval(), config.session().updateInterval(), TimeUnit.SECONDS);
-    }
-
-    private void tick() {
-        try {
-            sessionManager.updateSession(sessionInfo);
-        } catch (SessionUpdateException e) {
-            Logger sessionLogger = sessionManager.logger();
-            if (e.getCause() instanceof HttpTimeoutException) {
-                sessionLogger.warn("Xbox session update timed out. The next scheduled update will retry.");
-                sessionLogger.debug(sessionLogger.getStackTrace(e));
-            } else {
-                sessionLogger.error("Failed to update session information!", e);
-            }
-        }
     }
 }

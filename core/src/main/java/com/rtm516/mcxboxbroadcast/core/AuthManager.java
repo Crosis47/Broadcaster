@@ -73,8 +73,13 @@ public class AuthManager {
         }
     }
 
-    private BedrockAuthManager loadCache(HttpClient client) throws IOException {
-        String cacheData = storageManager.cache();
+    private BedrockAuthManager loadCache(HttpClient client) {
+        String cacheData;
+        try {
+            cacheData = storageManager.cache();
+        } catch (IOException e) {
+            throw new CacheAccessException(e);
+        }
         if (cacheData.isBlank()) {
             return null;
         }
@@ -89,6 +94,12 @@ public class AuthManager {
         } catch (RuntimeException e) {
             logger.warn("Could not read saved authentication data. Starting device sign-in.");
             return null;
+        }
+    }
+
+    static final class CacheAccessException extends AuthenticationException {
+        CacheAccessException(IOException cause) {
+            super("Could not read the Xbox authentication cache. Check the cache path and its permissions.", cause);
         }
     }
 

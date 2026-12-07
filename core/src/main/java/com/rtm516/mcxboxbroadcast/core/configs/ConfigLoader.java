@@ -1,5 +1,6 @@
 package com.rtm516.mcxboxbroadcast.core.configs;
 
+import com.rtm516.mcxboxbroadcast.core.Constants;
 import org.spongepowered.configurate.CommentedConfigurationNode;
 import org.spongepowered.configurate.ConfigurationNode;
 import org.spongepowered.configurate.ConfigurateException;
@@ -11,7 +12,7 @@ import org.spongepowered.configurate.yaml.NodeStyle;
 import org.spongepowered.configurate.yaml.YamlConfigurationLoader;
 
 import java.io.File;
-import java.util.Arrays;
+import java.util.function.IntSupplier;
 
 import static org.spongepowered.configurate.NodePath.path;
 import static org.spongepowered.configurate.transformation.TransformAction.remove;
@@ -51,8 +52,8 @@ public class ConfigLoader {
                 ConfigurationNode sessionInfo = value.node("session-info");
                 if (sessionInfo.hasChild("ip")) {
                     // Standalone, the server address moved out of session-info
-                    value.node("remote-address").set(sessionInfo.node("ip").raw());
-                    value.node("remote-port").set(sessionInfo.node("port").raw());
+                    value.node("remote-address").from(sessionInfo.node("ip"));
+                    value.node("remote-port").from(sessionInfo.node("port"));
                     sessionInfo.removeChild("ip");
                     sessionInfo.removeChild("port");
                 } else {
@@ -76,24 +77,47 @@ public class ConfigLoader {
         boolean originallyEmpty = !configFile.exists() || node.isNull();
 
         int currentVersion = TRANSFORMER.version(node);
+        if (configFile.isFile() && currentVersion < Constants.CONFIG_VERSION) {
+            YamlComments.retain(configFile.toPath(), node);
+        }
         TRANSFORMER.apply(node);
         int newVersion = TRANSFORMER.version(node);
 
-        CoreConfig config = node.get(CoreConfig.class);
+        // Apply JVM overrides to a separate tree so even a migration never saves them.
+        CommentedConfigurationNode effective = node.copy();
+        applyProperty(effective, "mcxboxbroadcast.remote.address", "session", "remote-address");
+        applyProperty(effective, "mcxboxbroadcast.remote.port", "session", "remote-port");
+        CoreConfig config = effective.require(CoreConfig.class);
+        resolveRemotePort(config.session().remotePort(), () -> 19132);
 
         if (originallyEmpty || currentVersion != newVersion) {
-            // Keep ordering
-            CommentedConfigurationNode newRoot = CommentedConfigurationNode.root(loader.defaultOptions());
-            newRoot.set(config);
-
-            loader.save(newRoot);
+            CommentedConfigurationNode defaults = CommentedConfigurationNode.root(loader.defaultOptions());
+            defaults.set(node.require(CoreConfig.class));
+            node.mergeFrom(defaults);
+            loader.save(node);
         }
 
-        // Pull in system properties that override the config
-        applyProperty(node, "mcxboxbroadcast.remote.address", "session", "remote-address");
-        applyProperty(node, "mcxboxbroadcast.remote.port", "session", "remote-port");
+        return config;
+    }
 
-        return node.get(CoreConfig.class);
+    public static int resolveRemotePort(String configured, IntSupplier autoPort) {
+        if ("auto".equals(configured)) {
+            int port = autoPort.getAsInt();
+            if (port >= 1 && port <= 65535) {
+                return port;
+            }
+            throw new IllegalArgumentException("The automatic signaling TCP port is invalid. Set session.remote-port explicitly.");
+        }
+        try {
+            int port = Integer.parseInt(configured);
+            if (port >= 1 && port <= 65535) {
+                return port;
+            }
+        } catch (NumberFormatException ignored) {
+            // Report the effective config setting below.
+        }
+        throw new IllegalArgumentException(
+            "session.remote-port (or -Dmcxboxbroadcast.remote.port) must be auto or a TCP port from 1 to 65535.");
     }
 
     private static void applyProperty(ConfigurationNode node, String property, Object... path) throws ConfigurateException {
@@ -106,6 +130,7 @@ public class ConfigLoader {
     private static YamlConfigurationLoader createLoader(File configFile, String platformName) {
         return YamlConfigurationLoader.builder()
             .file(configFile)
+            .commentsEnabled(true)
             .indent(2)
             .nodeStyle(NodeStyle.BLOCK)
             .defaultOptions(options -> InterfaceDefaultOptions.addTo(options, builder -> {
@@ -127,7 +152,7 @@ public class ConfigLoader {
     }
 
     private static TransformAction renameAndMove(String... newPath) {
-        return ((path, value) -> Arrays.stream(newPath).toArray());
+        return (path, value) -> newPath.clone();
     }
 
     private static TransformAction moveTo(String... newPath) {

@@ -8,8 +8,8 @@ import java.util.regex.Pattern;
 public class SessionInfo {
     private static final Pattern COLOR_PATTERN = Pattern.compile("\u00A7[\\w]");
 
-    private String hostName;
-    private String worldName;
+    private String hostName = "";
+    private String worldName = "";
     private int players;
     private int maxPlayers;
     private String ip;
@@ -20,16 +20,16 @@ public class SessionInfo {
     }
 
     public SessionInfo(CoreConfig.SessionConfig.SessionInfo config) {
-        this.hostName = config.hostName();
-        this.worldName = config.worldName();
+        setHostName(config.hostName());
+        setWorldName(config.worldName());
         this.players = config.players();
         this.maxPlayers = config.maxPlayers();
         this.gameMode = config.gameMode();
     }
 
     public SessionInfo(String hostName, String worldName, int players, int maxPlayers, String ip, int port) {
-        this.hostName = hostName;
-        this.worldName = worldName;
+        setHostName(hostName);
+        setWorldName(worldName);
         this.players = players;
         this.maxPlayers = maxPlayers;
         this.ip = ip;

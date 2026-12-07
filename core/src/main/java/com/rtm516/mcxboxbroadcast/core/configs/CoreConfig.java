@@ -45,7 +45,7 @@ public interface CoreConfig {
 
         @Comment("""
             The TCP port that serves /v1/join, often 443 for an external signaling provider
-            auto uses Geyser's built-in signaling port, or 19132 for standalone""")
+            Use 1 to 65535, or auto for Geyser's TCP signaling port (falling back to its Bedrock port) or standalone port 19132""")
         @DefaultString("auto")
         String remotePort();
 
