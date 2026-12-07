@@ -1,11 +1,13 @@
 package com.rtm516.mcxboxbroadcast.core;
 
 import com.google.gson.JsonParser;
+import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.models.session.JoinSessionRequest;
 import com.rtm516.mcxboxbroadcast.core.nethernet.HttpRelaySignaling;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
+import com.rtm516.mcxboxbroadcast.core.storage.AuthCacheFixture;
 import com.sun.net.httpserver.HttpServer;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
@@ -29,6 +31,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import javax.net.ssl.SSLSession;
 import java.lang.reflect.Proxy;
+import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.SocketException;
@@ -37,11 +40,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
@@ -57,6 +62,7 @@ import java.util.concurrent.Delayed;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.Flow;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -396,6 +402,267 @@ class SessionLifecycleTest {
     }
 
     @Test
+    void skippedMembershipNotificationsCoalesceUntilCooldownAndRecoveryFinish() throws Exception {
+        var response = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.TOO_MANY_REQUESTS);
+        response.headers().set("Retry-After", "12");
+        session.relayFailure = new WebSocketClientHandshakeException("rate limited", response);
+        assertThrows(SessionRateLimitException.class, () ->
+            session.checkSessionApiRateLimit(new RateLimitedResponse("9"), "Xbox session membership"));
+        TestRta active = session.rtas.getFirst();
+        session.currentRelay().socket.close();
+        clock.advance(Duration.ZERO);
+
+        for (int i = 0; i < 5; i++) {
+            session.onRtaSessionChanged(active);
+            clock.advance(Duration.ZERO);
+        }
+        clock.advance(Duration.ofSeconds(11));
+        assertEquals(0, session.membershipReads);
+        clock.advance(Duration.ofSeconds(1));
+        assertEquals(1, session.membershipReads);
+        assertSame(active, session.rtas.getLast());
+        assertTrue(session.checkConnection());
+    }
+
+    @Test
+    void membershipNoticeDuringRenewalReconcilesOnceAndIgnoresRetiredSocket() {
+        TestRta previous = session.rtas.getFirst();
+        session.onNextWrite = () -> session.onRtaSessionChanged(previous);
+        clock.advance(Duration.ofMinutes(90));
+        assertEquals(1, session.membershipReads);
+        assertTrue(previous.retired);
+        session.onRtaSessionChanged(previous);
+        clock.advance(Duration.ZERO);
+        assertEquals(1, session.membershipReads);
+    }
+
+    @Test
+    void malformedRtaFramesDoNotPoisonLaterGoodFramesOrExposeTheirContents() {
+        TestRta rta = session.rtas.getFirst();
+        for (String frame : List.of("private-malformed-frame", "{}", "null", "[]", "[9]", "[1]",
+            "[1.0,1,0,42,{}]", "[1,9,0,42,{\"ConnectionId\":\"private-wrong-sequence\"}]",
+            "[1,1,2,42,{\"ConnectionId\":\"private-failed-subscribe\"}]", "[1,1,0,\"42\",{}]",
+            "[1,1,0,42,{\"ConnectionId\":123}]", "[1,1,0,42,{\"ConnectionId\":\" not-usable \"}]")) {
+            assertDoesNotThrow(() -> rta.onMessage(frame));
+        }
+        assertFalse(rta.getConnectionIdFuture().isDone());
+        assertTrue(rta.sent.isEmpty());
+
+        rta.onMessage("[1,1,0,42,{\"ConnectionId\":\"private-connection-id\"}]");
+        assertEquals("private-connection-id", rta.getConnectionIdFuture().join());
+        assertEquals(1, rta.sent.size());
+        rta.onMessage("[1,2,0,43,null]");
+        for (String frame : List.of("[3]", "[3,42,[]]", "[3,42,{\"ncid\":null}]", "[3,1,{\"ncid\":\"private-event\"}]",
+            "[3,42.5,{\"ncid\":\"private-event\"}]", "[3,43,{\"ncid\":\"private-event\"}]", "[4,\"invalid\"]")) {
+            rta.onMessage(frame);
+        }
+        clock.advance(Duration.ZERO);
+        assertEquals(0, session.membershipReads);
+        rta.onMessage("[3,42,{\"ncid\":\"private-event\"}]");
+        rta.onMessage("[3,43,{\"NotificationType\":\"IncomingFriendRequestCountChanged\"}]");
+        clock.advance(Duration.ZERO);
+        assertEquals(1, session.membershipReads);
+        assertEquals(1, session.friendNotices);
+        rta.onMessage("[3,42,{\"shoulderTaps\":[]}]");
+        rta.onMessage("[4]");
+        clock.advance(Duration.ZERO);
+        assertEquals(2, session.membershipReads);
+        rta.onClose(1000, "private-close-reason", true);
+        assertFalse(String.join("\n", session.log.messages).contains("private-"));
+    }
+
+    @Test
+    void stagedRolloverRefreshesItsConnectionIfRenewalWinsTheRace() throws Exception {
+        try (var manager = new TestPrimary(null)) {
+            manager.xbox.add(200, roster(28));
+            manager.xbox.add(201, roster(1));
+            manager.xbox.add(429, "", "Retry-After", "5");
+            manager.writeSession();
+            manager.clock.advance(Duration.ZERO);
+            String stagedPath = manager.xbox.requests.get(1).path();
+
+            manager.sessionInfo.setConnectionId("renewed-connection");
+            manager.sessionInfo.setHandleId(manager.sessionInfo.getHandleId());
+            manager.xbox.add(200, roster(1));
+            manager.xbox.add(201, "{\"id\":\"new-handle\"}");
+            manager.xbox.add(200, roster(1));
+            manager.clock.advance(Duration.ofSeconds(5));
+
+            assertEquals(stagedPath, manager.xbox.requests.get(3).path());
+            assertTrue(manager.xbox.requests.get(3).body().contains("renewed-connection"));
+            assertEquals(stagedPath, manager.xbox.requests.get(5).path());
+            assertEquals("renewed-connection", manager.publication().connectionId());
+        }
+    }
+
+    @Test
+    void unchangedRosterRetriesNonceWriteUntilValidAcknowledgement() throws Exception {
+        try (var manager = new TestPrimary(null)) {
+            String roster = roster(2);
+            manager.xbox.add(200, roster);
+            manager.xbox.add(500, "private-nonce-error");
+            assertThrows(SessionUpdateException.class, manager::updateNonces);
+            String firstNonce = manager.xbox.requests.get(1).nonce("101");
+            assertTrue(firstNonce.matches("[a-f0-9]{16}"));
+
+            manager.xbox.add(200, "{\"members\":{\"0\":{\"constants\":{\"system\":{\"xuid\":101}}}}}");
+            assertThrows(SessionUpdateException.class, manager::updateNonces);
+            assertEquals(3, manager.xbox.requests.size());
+
+            manager.xbox.add(200, roster);
+            manager.xbox.add(200, "{\"members\":null}");
+            assertThrows(SessionUpdateException.class, manager::updateNonces);
+            assertEquals(firstNonce, manager.xbox.requests.get(4).nonce("101"));
+
+            manager.xbox.add(200, roster);
+            manager.xbox.add(200, roster);
+            manager.updateNonces();
+            assertEquals(firstNonce, manager.xbox.requests.get(6).nonce("101"));
+            manager.xbox.add(200, roster);
+            manager.updateNonces();
+            assertEquals(List.of("GET", "PUT", "GET", "GET", "PUT", "GET", "PUT", "GET"),
+                manager.xbox.requests.stream().map(SentRequest::method).toList());
+            assertFalse(String.join("\n", manager.log.messages).contains(firstNonce));
+        }
+    }
+
+    @Test
+    void rolloverRetainsCoherentParentUntilHandleConfirmationAndRetriesOldClose() throws Exception {
+        try (var manager = new TestPrimary(null)) {
+            var original = manager.publication();
+            manager.xbox.add(200, roster(28));
+            manager.xbox.add(201, roster(1));
+            manager.xbox.add(429, "private-handle-response", "Retry-After", "7");
+            manager.writeSession();
+            manager.clock.advance(Duration.ZERO);
+
+            String stagedId = manager.xbox.requests.get(1).path().replaceFirst(".*/", "");
+            assertNotEquals(original.sessionId(), stagedId);
+            assertEquals(stagedId, manager.xbox.requests.get(2).handleTarget());
+            assertSame(original, manager.publication());
+            manager.clock.advance(Duration.ofSeconds(6));
+            assertEquals(3, manager.xbox.requests.size());
+
+            manager.xbox.add(201, "{\"id\":\"new-handle\"}");
+            manager.xbox.add(200, roster(1));
+            manager.clock.advance(Duration.ofSeconds(1));
+            assertEquals(stagedId, manager.xbox.requests.get(3).handleTarget());
+            assertEquals(stagedId, manager.getSessionId());
+            assertEquals("new-handle", manager.publication().handleId());
+            assertEquals(original.connectionId(), manager.publication().connectionId());
+            assertTrue(manager.xbox.requests.get(4).path().endsWith("/" + stagedId));
+            manager.clock.advance(Duration.ofSeconds(29));
+            assertEquals(5, manager.xbox.requests.size());
+
+            manager.xbox.add(503, "private-close-response", "Retry-After", "9");
+            manager.clock.advance(Duration.ofSeconds(1));
+            assertTrue(manager.xbox.requests.get(5).path().endsWith("/" + original.sessionId()));
+            manager.clock.advance(Duration.ofSeconds(8));
+            assertEquals(6, manager.xbox.requests.size());
+            manager.xbox.add(404, "private-close-response");
+            manager.clock.advance(Duration.ofSeconds(1));
+            assertEquals(manager.xbox.requests.get(5), manager.xbox.requests.get(6));
+            assertFalse(String.join("\n", manager.log.messages).contains("private-"));
+        }
+    }
+
+    @Test
+    void childRetriesHandleAfterJoiningAndUsesOneParentSnapshotPerAttempt() throws Exception {
+        try (var parent = new TestPrimary(null)) {
+            XboxScript xbox = new XboxScript();
+            var child = new SubSessionManager("child", parent, null, null, parent.log) {
+                @Override public String getTokenHeader() { return "test-token"; }
+                @Override long nanoTime() { return parent.clock.now; }
+                @Override <T> HttpResponse<T> sendXboxRequest(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+                    return xbox.send(request);
+                }
+            };
+            try {
+                child.initialized = true;
+                var original = parent.publication();
+                xbox.add(200, "{}");
+                xbox.add(429, "private-child-response", "Retry-After", "8");
+                child.queueParentRejoin();
+                child.queueParentRejoin();
+                parent.clock.advance(Duration.ZERO);
+                assertEquals(original.sessionId(), xbox.requests.get(1).handleTarget());
+                parent.clock.advance(Duration.ofSeconds(7));
+                assertEquals(2, xbox.requests.size());
+
+                xbox.add(201, "{\"id\":\"child-handle\"}");
+                xbox.add(200, "{}");
+                xbox.add(201, "{\"id\":\"new-child-handle\"}");
+                xbox.onNextSend = () -> {
+                    parent.sessionInfo.setConnectionId("new-connection");
+                    parent.sessionInfo.publishReference("new-session", "new-handle");
+                };
+                parent.clock.advance(Duration.ofSeconds(1));
+                assertEquals(original.sessionId(), xbox.requests.get(2).handleTarget());
+                assertTrue(xbox.requests.get(3).path().endsWith("/new-handle/session"));
+                assertTrue(xbox.requests.get(3).body().contains("new-connection"));
+                assertEquals("new-session", xbox.requests.get(4).handleTarget());
+                assertFalse(String.join("\n", parent.log.messages).contains("private-child-response"));
+            } finally {
+                child.shutdown();
+            }
+        }
+    }
+
+    @Test
+    void handleValidationIsStatusFirstAndSessionDumpsAreSafeToShare(@TempDir Path directory) throws Exception {
+        try (var manager = new TestPrimary(new AuthCacheFixture(directory))) {
+            String sessionId = manager.getSessionId();
+            manager.xbox.add(500, "private-non-json");
+            assertTrue(assertThrows(SessionCreationException.class, () -> manager.createActivityHandle(sessionId))
+                .getMessage().contains("status 500"));
+            for (String body : List.of("null", "{}", "{\"id\":5}", "{\"id\":\" \"}", "{\"id\":\"../private-handle\"}")) {
+                manager.xbox.add(201, body);
+                assertThrows(SessionCreationException.class, () -> manager.createActivityHandle(sessionId));
+            }
+            manager.xbox.add(201, "{\"id\":\"private-handle\",\"connectionId\":\"private-connection\"}");
+            assertEquals("private-handle", manager.createActivityHandle(sessionId));
+
+            String roster = roster(2);
+            String currentBody = roster.substring(0, roster.length() - 1) + ",\"private-nonces\":{\"101\":\"private-nonce\"}}";
+            manager.xbox.add(200, currentBody);
+            manager.dumpSession();
+            manager.clock.advance(Duration.ZERO);
+            String last = Files.readString(directory.resolve("lastSessionResponse.json"));
+            String current = Files.readString(directory.resolve("currentSessionResponse.json"));
+            assertEquals(201, JsonParser.parseString(last).getAsJsonObject().get("status").getAsInt());
+            assertTrue(JsonParser.parseString(last).getAsJsonObject().get("handleConfirmed").getAsBoolean());
+            assertEquals(2, JsonParser.parseString(current).getAsJsonObject().get("memberCount").getAsInt());
+            assertFalse((last + current).contains("private-"));
+            assertFalse(current.contains("101"));
+        }
+    }
+
+    @Test
+    void friendCountAndPresenceDescribeTheActualResponse() {
+        try (var manager = new TestPrimary(null)) {
+            manager.xbox.add(503, "{\"targetFriendCount\":5}");
+            manager.xbox.add(200, "{}");
+            manager.xbox.add(200, "{\"targetFriendCount\":\"0\"}");
+            manager.xbox.add(200, "{\"targetFriendCount\":0}");
+            assertEquals("unavailable", manager.friendCount());
+            assertEquals("unavailable", manager.friendCount());
+            assertEquals("unavailable", manager.friendCount());
+            assertEquals("0/" + Constants.MAX_FRIENDS, manager.friendCount());
+
+            manager.xbox.add(500, null);
+            manager.updatePresence();
+            assertTrue(manager.log.messages.contains("Retrying presence update in 300 seconds"));
+            assertTrue(manager.log.messages.stream().noneMatch(message -> message.startsWith("Presence updated")));
+            manager.xbox.add(200, null, "X-Heartbeat-After", "-2");
+            manager.clock.advance(Duration.ofSeconds(300));
+            assertEquals(Duration.ofSeconds(300), manager.clock.nextDelay());
+            manager.xbox.add(200, null, "X-Heartbeat-After", "60");
+            manager.clock.advance(Duration.ofSeconds(300));
+            assertEquals(Duration.ofSeconds(60), manager.clock.nextDelay());
+        }
+    }
+
+    @Test
     void rtaUpgradeExposesRetryAfterBeforeSubscription() throws Exception {
         TestRta rta = session.rtas.getFirst();
         var response = new HandshakeImpl1Server();
@@ -536,6 +803,105 @@ class SessionLifecycleTest {
         }
     }
 
+    private static String roster(int members) {
+        var roster = new HashMap<String, Object>();
+        for (int i = 0; i < members; i++) {
+            roster.put(Integer.toString(i), Map.of("constants", Map.of("system", Map.of("xuid", Integer.toString(100 + i)))));
+        }
+        return Constants.GSON.toJson(Map.of("members", roster));
+    }
+
+    private static final class TestPrimary extends SessionManager implements AutoCloseable {
+        final TestClock clock = new TestClock();
+        final XboxScript xbox = new XboxScript();
+        final TestLogger log = (TestLogger) logger;
+
+        TestPrimary(StorageManager storage) {
+            super(storage, null, new TestLogger());
+            sessionInfo = new ExpandedSessionInfo("connection", "100", new SessionInfo("Test", "World", 1, 10, "localhost", 19132));
+            sessionInfo.publishReference("old-session", "old-handle");
+            initialized = true;
+        }
+
+        @Override public TestClock scheduledThread() { return clock; }
+        @Override public String getTokenHeader() { return "test-token"; }
+        @Override public String getXuid() { return "100"; }
+        @Override protected boolean checkConnection() { return initialized; }
+        @Override long nanoTime() { return clock.now; }
+        @Override <T> HttpResponse<T> sendXboxRequest(HttpRequest request, HttpResponse.BodyHandler<T> handler) {
+            return xbox.send(request);
+        }
+
+        @Override
+        public void close() {
+            shutdown();
+            clock.shutdownNow();
+        }
+    }
+
+    private record SentRequest(String method, String path, String body) {
+        String handleTarget() {
+            return JsonParser.parseString(body).getAsJsonObject().getAsJsonObject("sessionRef").get("name").getAsString();
+        }
+
+        String nonce(String xuid) {
+            return JsonParser.parseString(body).getAsJsonObject().getAsJsonObject("properties").getAsJsonObject("custom")
+                .getAsJsonObject("nonces").get(xuid).getAsString();
+        }
+    }
+
+    private static final class XboxScript {
+        final ArrayDeque<XboxReply> replies = new ArrayDeque<>();
+        final List<SentRequest> requests = new ArrayList<>();
+        Runnable onNextSend = () -> {};
+
+        void add(int status, String body) {
+            replies.add(new XboxReply(status, body, HttpHeaders.of(Map.of(), (key, value) -> true)));
+        }
+
+        void add(int status, String body, String header, String value) {
+            replies.add(new XboxReply(status, body, HttpHeaders.of(Map.of(header, List.of(value)), (key, values) -> true)));
+        }
+
+        @SuppressWarnings("unchecked")
+        <T> HttpResponse<T> send(HttpRequest request) {
+            requests.add(new SentRequest(request.method(), request.uri().getPath(), requestBody(request)));
+            Runnable callback = onNextSend;
+            onNextSend = () -> {};
+            callback.run();
+            assertFalse(replies.isEmpty(), "Unexpected Xbox request " + request.method() + " " + request.uri());
+            return (HttpResponse<T>) replies.remove();
+        }
+
+        private static String requestBody(HttpRequest request) {
+            if (request.bodyPublisher().isEmpty()) {
+                return "";
+            }
+            var body = new CompletableFuture<String>();
+            request.bodyPublisher().orElseThrow().subscribe(new Flow.Subscriber<>() {
+                private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+
+                @Override public void onSubscribe(Flow.Subscription subscription) { subscription.request(Long.MAX_VALUE); }
+                @Override public void onNext(ByteBuffer buffer) {
+                    byte[] chunk = new byte[buffer.remaining()];
+                    buffer.get(chunk);
+                    bytes.writeBytes(chunk);
+                }
+                @Override public void onError(Throwable error) { body.completeExceptionally(error); }
+                @Override public void onComplete() { body.complete(bytes.toString(StandardCharsets.UTF_8)); }
+            });
+            return body.join();
+        }
+    }
+
+    private record XboxReply(int statusCode, String body, HttpHeaders headers) implements HttpResponse<String> {
+        @Override public HttpRequest request() { throw new UnsupportedOperationException(); }
+        @Override public Optional<HttpResponse<String>> previousResponse() { return Optional.empty(); }
+        @Override public Optional<SSLSession> sslSession() { return Optional.empty(); }
+        @Override public URI uri() { throw new UnsupportedOperationException(); }
+        @Override public HttpClient.Version version() { return HttpClient.Version.HTTP_1_1; }
+    }
+
     private static final class TestSession extends SessionManagerCore {
         final List<TestRta> rtas = new ArrayList<>();
         final List<TestRelay> relays = new ArrayList<>();
@@ -543,6 +909,8 @@ class SessionLifecycleTest {
         final TestLogger log;
         final ScheduledThreadPoolExecutor worker;
         int publications;
+        int membershipReads;
+        int friendNotices;
         boolean failPublication;
         boolean blockRelay;
         String messagingId = "initial-pmid";
@@ -571,6 +939,8 @@ class SessionLifecycleTest {
         @Override public String getSessionId() { return sessionInfo.getSessionId(); }
         @Override protected boolean handleFriendship() { return false; }
         @Override protected void writeSession() { fail("Real Xbox writes are disabled in lifecycle tests"); }
+        @Override public void updateNonces() { membershipReads++; }
+        @Override void onRtaFriendChanged(RtaWebsocketClient websocket) { friendNotices++; }
         @Override long nanoTime() { return worker instanceof TestClock clock ? clock.now : super.nanoTime(); }
 
         @Override
@@ -663,6 +1033,7 @@ class SessionLifecycleTest {
 
     private static final class TestRta extends RtaWebsocketClient {
         final String id;
+        final List<String> sent = new ArrayList<>();
         boolean open = true;
         boolean retired;
 
@@ -673,6 +1044,7 @@ class SessionLifecycleTest {
 
         @Override public String getConnectionId() { return id; }
         @Override public boolean isOpen() { return open; }
+        @Override public void send(String message) { sent.add(message); }
         @Override void retire() { open = false; retired = true; }
     }
 
@@ -742,11 +1114,12 @@ class SessionLifecycleTest {
 
     private static final class TestLogger implements Logger {
         final List<Throwable> errors = new ArrayList<>();
-        @Override public void info(String message) { }
-        @Override public void warn(String message) { }
-        @Override public void error(String message) { }
-        @Override public void error(String message, Throwable ex) { errors.add(ex); }
-        @Override public void debug(String message) { }
+        final List<String> messages = new ArrayList<>();
+        @Override public void info(String message) { messages.add(message); }
+        @Override public void warn(String message) { messages.add(message); }
+        @Override public void error(String message) { messages.add(message); }
+        @Override public void error(String message, Throwable ex) { messages.add(message); errors.add(ex); }
+        @Override public void debug(String message) { messages.add(message); }
         @Override public Logger prefixed(String prefixString) { return this; }
     }
 }

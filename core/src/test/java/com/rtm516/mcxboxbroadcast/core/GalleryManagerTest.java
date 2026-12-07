@@ -1,5 +1,6 @@
 package com.rtm516.mcxboxbroadcast.core;
 
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -9,11 +10,14 @@ import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpRequest;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -31,6 +35,105 @@ class GalleryManagerTest {
                 assertFalse(responses.isEmpty(), () -> "Unexpected gallery request: " + request.method());
                 return responses.remove();
             });
+
+    @Test
+    void logsRequestStageAndSafeCauseWithoutRawExceptionDetails() throws IOException {
+        var warnings = new ArrayList<String>();
+        var logger = new QuietLogger() {
+            @Override public void warn(String message) { warnings.add(message); }
+        };
+        var failing = new GalleryManager(logger, () -> "123", () -> "test-token", (request, limit, deadline) -> {
+            if (request.method().equals("GET")) {
+                return new GalleryManager.Response(200,
+                        "{\"result\":{\"showcasedImages\":[]}}".getBytes(StandardCharsets.UTF_8));
+            }
+            throw new IOException("sensitive URL", new UnresolvedAddressException());
+        });
+        assertFalse(failing.setShowcase(screenshot().toFile()));
+        assertEquals(List.of("Showcase image sync could not be confirmed: gallery upload: DNS lookup failed"), warnings);
+    }
+
+    @Test
+    void galleryTransportDistinguishesMissingHeadersTruncatedBodyAndOversizedBody() throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/no-headers", exchange -> exchange.close());
+        server.createContext("/truncated", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, 100);
+                exchange.getResponseBody().write("private-body-marker".getBytes(StandardCharsets.UTF_8));
+            }
+        });
+        server.createContext("/oversized", exchange -> {
+            try (exchange) {
+                byte[] body = "private-body-marker".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.start();
+        try {
+            String missing = failureFor(server, "/no-headers", 1024);
+            String truncated = failureFor(server, "/truncated", 1024);
+            String oversized = failureFor(server, "/oversized", 4);
+            assertTrue(missing.startsWith("before response headers: "), missing);
+            assertTrue(truncated.startsWith("after HTTP 200 over HTTP/1.1: "), truncated);
+            assertTrue(oversized.startsWith("after HTTP 200 over HTTP/1.1: response exceeded the 4-byte limit (received at least "),
+                oversized);
+            assertFalse((missing + truncated + oversized).contains("private-body-marker"));
+            var limitedGallery = new GalleryManager(new QuietLogger(), () -> "123", () -> "test-token",
+                (request, limit, deadline) -> {
+                    requests.add(request);
+                    return GalleryManager.send(loopbackGet(server, "/oversized"), 4, deadline);
+                });
+            assertFalse(limitedGallery.setShowcase(screenshot().toFile()));
+            assertEquals(List.of("GET"), methods());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static String failureFor(HttpServer server, String path, int limit) {
+        IOException error = assertThrows(IOException.class,
+            () -> GalleryManager.send(loopbackGet(server, path), limit, System.nanoTime() + Duration.ofSeconds(4).toNanos()));
+        return GalleryManager.describeRequestFailure(error);
+    }
+
+    private static HttpRequest loopbackGet(HttpServer server, String path) {
+        URI uri = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + path);
+        return HttpRequest.newBuilder(uri).GET().build();
+    }
+
+    @Test
+    void readsGalleryAboveOldByteLimitAndKeepsAnExistingFeaturedMatch() throws IOException {
+        Path screenshot = screenshot();
+        byte[] image = Files.readAllBytes(screenshot);
+        byte[] list = ("{\"result\":{\"showcasedImages\":[" + item("match", true) + "]},\"metadata\":\""
+            + "x".repeat(300 * 1024) + "\"}").getBytes(StandardCharsets.UTF_8);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/list", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, list.length);
+                exchange.getResponseBody().write(list);
+            }
+        });
+        server.start();
+        try {
+            var largeGallery = new GalleryManager(new QuietLogger(), () -> "123", () -> "test-token",
+                (request, limit, deadline) -> {
+                    requests.add(request);
+                    if (request.uri().getPath().endsWith("/xuid/123")) {
+                        return GalleryManager.send(loopbackGet(server, "/list"), limit, deadline);
+                    }
+                    assertTrue(request.uri().getPath().endsWith("/image/match"));
+                    assertEquals(4 * 1024 * 1024, limit);
+                    return new GalleryManager.Response(200, image);
+                });
+            assertTrue(largeGallery.setShowcase(screenshot.toFile()));
+            assertEquals(List.of("GET", "GET"), methods());
+        } finally {
+            server.stop(0);
+        }
+    }
 
     @Test
     void findsFeaturedMatchAndRechecksOnlyTheListOnRepeat() throws IOException {
@@ -170,7 +273,7 @@ class GalleryManagerTest {
         return requests.stream().map(HttpRequest::method).toList();
     }
 
-    private static final class QuietLogger implements Logger {
+    private static class QuietLogger implements Logger {
         @Override public void info(String message) {}
         @Override public void warn(String message) {}
         @Override public void error(String message) {}

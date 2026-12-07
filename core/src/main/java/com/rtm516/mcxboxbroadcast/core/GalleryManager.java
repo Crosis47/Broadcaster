@@ -9,15 +9,24 @@ import com.rtm516.mcxboxbroadcast.core.models.gallery.GalleryUploadResponse;
 
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
+import javax.net.ssl.SSLException;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.ProtocolException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
+import java.net.UnknownHostException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.channels.UnresolvedAddressException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,13 +40,15 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 public class GalleryManager {
     private static final URI GALLERY = URI.create(Constants.GALLERY);
     private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final int IMAGE_LIMIT = 4 * 1024 * 1024;
-    private static final int JSON_LIMIT = 256 * 1024;
+    private static final int GALLERY_LIST_LIMIT = 8 * 1024 * 1024;
+    private static final int UPLOAD_RESPONSE_LIMIT = 256 * 1024;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration SYNC_TIMEOUT = Duration.ofSeconds(15);
     private final Logger logger;
@@ -119,7 +130,7 @@ public class GalleryManager {
 
     private GalleryImage[] getImages(String account, String authorization, long deadline) throws IOException, InterruptedException {
         URI uri = URI.create(GALLERY + "/xuid/" + account);
-        GalleryResponse response = JSON.fromJson(json(get(uri, authorization, JSON_LIMIT, deadline)), GalleryResponse.class);
+        GalleryResponse response = JSON.fromJson(json(get("gallery list", uri, authorization, GALLERY_LIST_LIMIT, deadline)), GalleryResponse.class);
         GalleryImage[] images = response == null || response.result() == null ? null : response.result().showcasedImages();
         if (images == null || images.length > 64) {
             throw new IOException("Unsupported gallery list");
@@ -140,10 +151,11 @@ public class GalleryManager {
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid gallery image URL");
         }
-        return get(uri, authorization, IMAGE_LIMIT, deadline);
+        return get("gallery image", uri, authorization, IMAGE_LIMIT, deadline);
     }
 
-    private byte[] get(URI uri, String authorization, int limit, long deadline) throws IOException, InterruptedException {
+    private byte[] get(String operation, URI uri, String authorization, int limit, long deadline)
+            throws IOException, InterruptedException {
         HttpRequest request = request(uri, authorization).GET().build();
         IOException failure = null;
         for (int attempt = 0; attempt < 2 && deadline - System.nanoTime() > 0; attempt++) {
@@ -151,13 +163,16 @@ public class GalleryManager {
             try {
                 response = exchange.send(request, limit, deadline);
             } catch (IOException e) {
-                failure = e;
+                failure = new IOException(operation + ": " + describeRequestFailure(e));
+                if (responseLimitFailure(e) != null) {
+                    break;
+                }
                 continue;
             }
             if (response.status() == 200) {
                 return response.body();
             }
-            failure = new IOException("Gallery read returned HTTP " + response.status());
+            failure = new IOException(operation + " returned HTTP " + response.status());
             if (response.status() < 500) {
                 break;
             }
@@ -173,7 +188,12 @@ public class GalleryManager {
                 .header("x-ms-showcased-timetaken", attributes.lastModifiedTime().toInstant().toString())
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
         // A timed-out POST may have succeeded. A later sync starts by reading the gallery again.
-        Response result = exchange.send(upload, JSON_LIMIT, deadline);
+        Response result;
+        try {
+            result = exchange.send(upload, UPLOAD_RESPONSE_LIMIT, deadline);
+        } catch (IOException e) {
+            throw new IOException("gallery upload: " + describeRequestFailure(e));
+        }
         if (result.status() != 202) {
             throw new IOException("Gallery upload returned HTTP " + result.status());
         }
@@ -264,19 +284,23 @@ public class GalleryManager {
                 .connectTimeout(REQUEST_TIMEOUT).followRedirects(HttpClient.Redirect.NEVER).build();
     }
 
-    private static Response send(HttpRequest request, int limit, long deadline) throws IOException, InterruptedException {
+    static Response send(HttpRequest request, int limit, long deadline) throws IOException, InterruptedException {
         long remaining = Math.min(REQUEST_TIMEOUT.toNanos(), deadline - System.nanoTime());
         if (remaining <= 0) {
-            throw new IOException("Gallery sync timed out");
+            throw new HttpTimeoutException("Gallery sync timed out");
         }
-        var future = Client.INSTANCE.sendAsync(request, info -> new LimitedBody(limit));
+        var received = new AtomicReference<ResponseStatus>();
+        var future = Client.INSTANCE.sendAsync(request, info -> {
+            received.set(new ResponseStatus(info.statusCode(), info.version()));
+            return new LimitedBody(limit);
+        });
         try {
             var response = future.get(remaining, TimeUnit.NANOSECONDS);
             return new Response(response.statusCode(), response.body());
         } catch (TimeoutException e) {
-            throw new IOException("Gallery request timed out");
+            throw new RequestFailure(received.get(), new HttpTimeoutException("Gallery request timed out"));
         } catch (ExecutionException e) {
-            throw new IOException("Gallery response could not be read");
+            throw new RequestFailure(received.get(), e.getCause());
         } finally {
             if (!future.isDone()) {
                 future.cancel(true);
@@ -284,12 +308,86 @@ public class GalleryManager {
         }
     }
 
+    static String describeRequestFailure(Throwable failure) {
+        if (failure instanceof RequestFailure request) {
+            String stage = request.response == null ? "before response headers"
+                : "after HTTP " + request.response.code()
+                    + " over " + (request.response.version() == HttpClient.Version.HTTP_2 ? "HTTP/2" : "HTTP/1.1");
+            return stage + ": " + describeTransportFailure(request.getCause());
+        }
+        return describeTransportFailure(failure);
+    }
+
+    private static String describeTransportFailure(Throwable failure) {
+        ResponseTooLargeException limitFailure = responseLimitFailure(failure);
+        if (limitFailure != null) {
+            return limitFailure.getMessage();
+        }
+        boolean unexpectedEnd = false;
+        boolean socketFailed = false;
+        boolean connectionFailed = false;
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof UnknownHostException || cause instanceof UnresolvedAddressException) {
+                return "DNS lookup failed";
+            }
+            if (cause instanceof HttpTimeoutException || cause instanceof SocketTimeoutException) {
+                return "request timed out";
+            }
+            if (cause instanceof SSLException) {
+                return "TLS connection failed";
+            }
+            if (cause instanceof ProtocolException) {
+                return "invalid HTTP response";
+            }
+            unexpectedEnd |= cause instanceof EOFException;
+            connectionFailed |= cause instanceof ConnectException;
+            socketFailed |= cause instanceof SocketException;
+        }
+        if (connectionFailed) {
+            return "connection failed";
+        }
+        if (unexpectedEnd) {
+            return "peer closed the connection before the response completed";
+        }
+        return socketFailed ? "socket I/O failed" : "response could not be read";
+    }
+
+    private static ResponseTooLargeException responseLimitFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ResponseTooLargeException limit) {
+                return limit;
+            }
+        }
+        return null;
+    }
+
+    private record ResponseStatus(int code, HttpClient.Version version) {}
+
+    private static final class RequestFailure extends IOException {
+        private final ResponseStatus response;
+
+        RequestFailure(ResponseStatus response, Throwable cause) {
+            super(cause);
+            this.response = response;
+        }
+    }
+
+    private static final class ResponseTooLargeException extends IOException {
+        ResponseTooLargeException(int limit, long received) {
+            super("response exceeded the " + limit + "-byte limit (received at least " + received + " bytes)");
+        }
+    }
+
     private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
         private final HttpResponse.BodySubscriber<byte[]> body = HttpResponse.BodySubscribers.ofByteArray();
+        private final int limit;
         private long remaining;
         private Flow.Subscription subscription;
 
-        LimitedBody(int limit) { remaining = limit; }
+        LimitedBody(int limit) {
+            this.limit = limit;
+            this.remaining = limit;
+        }
 
         @Override public CompletionStage<byte[]> getBody() { return body.getBody(); }
         @Override public void onSubscribe(Flow.Subscription subscription) {
@@ -300,8 +398,8 @@ public class GalleryManager {
             for (ByteBuffer buffer : buffers) {
                 remaining -= buffer.remaining();
                 if (remaining < 0) {
+                    body.onError(new ResponseTooLargeException(limit, limit - remaining));
                     subscription.cancel();
-                    body.onError(new IOException("Gallery response exceeds the byte limit"));
                     return;
                 }
             }

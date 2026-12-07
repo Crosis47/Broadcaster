@@ -17,8 +17,12 @@ public class JoinSessionRequest {
     }
 
     public JoinSessionRequest(ExpandedSessionInfo sessionInfo, String connectionId) {
+        this(sessionInfo.getXuid(), connectionId);
+    }
+
+    public JoinSessionRequest(String xuid, String connectionId) {
         Map<String, MemberConstantsSystem> constants = new HashMap<>() {{
-            put("system", new MemberConstantsSystem(sessionInfo.getXuid(), true));
+            put("system", new MemberConstantsSystem(xuid, true));
         }};
         Map<String, MemberPropertiesSystem> properties = new HashMap<>() {{
             put("system", new MemberPropertiesSystem(true, connectionId, new MemberSubscription()));

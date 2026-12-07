@@ -1,0 +1,35 @@
+package com.rtm516.mcxboxbroadcast.core;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.Strictness;
+
+final class XboxResponse {
+    static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
+
+    private XboxResponse() {
+    }
+
+    static String string(JsonElement value) {
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
+            ? value.getAsString() : null;
+    }
+
+    static JsonObject object(JsonElement value) {
+        return value != null && value.isJsonObject() ? value.getAsJsonObject() : null;
+    }
+
+    static long unsignedInt(JsonElement value) {
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
+            return -1;
+        }
+        String number = value.getAsString();
+        if (!number.matches("[0-9]{1,10}")) {
+            return -1;
+        }
+        long parsed = Long.parseLong(number);
+        return parsed <= 0xffff_ffffL ? parsed : -1;
+    }
+}

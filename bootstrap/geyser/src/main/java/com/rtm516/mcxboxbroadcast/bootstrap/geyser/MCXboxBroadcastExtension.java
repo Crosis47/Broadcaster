@@ -56,14 +56,14 @@ public class MCXboxBroadcastExtension implements Extension {
         event.register(Command.builder(this)
             .source(CommandSource.class)
             .name("dumpsession")
-            .description("Dump the current session to json files.")
+            .description("Write shareable session summaries.")
             .executor((source, command, args) -> {
                 if (!source.isConsole()) {
                     source.sendMessage("This command can only be ran from the console.");
                     return;
                 }
 
-                logger.info("Dumping session responses to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
+                logger.info("Writing shareable session summaries to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
 
                 sessionManager.dumpSession();
             })

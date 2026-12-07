@@ -10,8 +10,7 @@ public class ExpandedSessionInfo extends SessionInfo {
     private volatile String connectionId;
     private String xuid;
     private String rakNetGUID;
-    private String sessionId;
-    private String handleId;
+    private volatile Publication publication = new Publication(UUID.randomUUID().toString(), null, null, null);
 
     private BigInteger netherNetId;
     private String deviceId;
@@ -22,7 +21,6 @@ public class ExpandedSessionInfo extends SessionInfo {
         this.xuid = xuid;
         this.rakNetGUID = "";
 
-        this.sessionId = UUID.randomUUID().toString();
         this.netherNetId = BigInteger.valueOf(Math.abs(RANDOM.nextLong()));
         this.deviceId = UUID.randomUUID().toString();
         this.pmsgId = null;
@@ -71,11 +69,11 @@ public class ExpandedSessionInfo extends SessionInfo {
     }
 
     public String getSessionId() {
-        return sessionId;
+        return publication.sessionId();
     }
 
     public void setSessionId(String sessionId) {
-        this.sessionId = sessionId;
+        publishReference(sessionId, null);
     }
 
     public BigInteger getNetherNetId() {
@@ -87,12 +85,22 @@ public class ExpandedSessionInfo extends SessionInfo {
     }
 
     public String getHandleId() {
-        return handleId;
+        return publication.handleId();
     }
 
     public void setHandleId(String handleId) {
-        this.handleId = handleId;
+        publishReference(getSessionId(), handleId);
     }
+
+    void publishReference(String sessionId, String handleId) {
+        publication = new Publication(sessionId, handleId, connectionId, xuid);
+    }
+
+    Publication publication() {
+        return publication;
+    }
+
+    record Publication(String sessionId, String handleId, String connectionId, String xuid) { }
 
     public String getPmsgId() {
         return pmsgId;

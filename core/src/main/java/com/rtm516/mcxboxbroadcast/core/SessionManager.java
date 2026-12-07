@@ -3,6 +3,7 @@ package com.rtm516.mcxboxbroadcast.core;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.Strictness;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
@@ -12,9 +13,8 @@ import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.XboxFriendsException;
 import com.rtm516.mcxboxbroadcast.core.models.friend.PeopleResponse;
 import com.rtm516.mcxboxbroadcast.core.models.session.CreateSessionRequest;
-import com.rtm516.mcxboxbroadcast.core.models.session.CreateSessionResponse;
+import com.rtm516.mcxboxbroadcast.core.models.session.SessionProperties;
 import com.rtm516.mcxboxbroadcast.core.models.session.SessionSystemProperties;
-import com.rtm516.mcxboxbroadcast.core.models.session.member.SessionMember;
 import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import org.java_websocket.util.NamedThreadFactory;
@@ -24,13 +24,16 @@ import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.security.SecureRandom;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -42,7 +45,6 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 /**
@@ -65,8 +67,15 @@ public class SessionManager extends SessionManagerCore {
 
     private final Map<String, String> nonces;
 
-    private final AtomicBoolean rotating = new AtomicBoolean(false);
+    private boolean nonceWritePending;
+    private Rotation rotation;
     private boolean hideOldSessions;
+
+    private static final class Rotation {
+        final String sessionId = UUID.randomUUID().toString();
+        String writtenConnectionId;
+        SessionProperties writtenProperties;
+    }
 
     /**
      * Create an instance of SessionManager
@@ -84,7 +93,7 @@ public class SessionManager extends SessionManagerCore {
         this.loginExecutor = Executors.newCachedThreadPool(new NamedThreadFactory("MCXboxBroadcast Login"));
         this.subSessionManagers = new ConcurrentHashMap<>();
         this.pendingSubSessions = new ConcurrentHashMap<>();
-        this.nonces = new ConcurrentHashMap<>();
+        this.nonces = new HashMap<>();
     }
 
     @Override
@@ -212,6 +221,7 @@ public class SessionManager extends SessionManagerCore {
                 }
 
                 subSessionManagers.put(id, subSessionManager);
+                subSessionManager.queueParentRejoin();
 
                 if (isNew) {
                     try {
@@ -330,14 +340,13 @@ public class SessionManager extends SessionManagerCore {
 
     @Override
     protected void onSessionCreated() {
-        // Sub-session memberships are bound to our previous connection, so they have to rejoin the new one
-        for (Map.Entry<String, SubSessionManager> subSession : subSessionManagers.entrySet()) {
-            try {
-                subSession.getValue().publishSession();
-            } catch (SessionCreationException | SessionUpdateException e) {
-                logger.error("Failed to rejoin sub-session " + subSession.getKey() + " to the session", e);
-            }
+        for (SubSessionManager child : subSessionManagers.values()) {
+            scheduleSessionTask(child::queueParentRejoin, Duration.ZERO);
         }
+    }
+
+    ExpandedSessionInfo.Publication publication() {
+        return sessionInfo == null ? null : sessionInfo.publication();
     }
 
     @Override
@@ -429,69 +438,87 @@ public class SessionManager extends SessionManagerCore {
     @Override
     public synchronized void updateNonces() throws SessionUpdateException {
         ensureSessionApiReady();
-        // Get session
-        HttpRequest createSessionRequest = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.CREATE_SESSION.formatted(this.sessionInfo.getSessionId())))
-            .header("Content-Type", "application/json")
+        HttpResponse<String> response = readSession(getSessionId());
+        checkSessionApiRateLimit(response, "Xbox session membership read");
+        if (response.statusCode() != 200) {
+            throw new SessionUpdateException("Unable to read Xbox membership, got status " + response.statusCode());
+        }
+
+        Roster roster = readRoster(response.body());
+        Set<String> players = roster.xuids();
+        players.remove(sessionInfo.getXuid());
+        if (!nonces.keySet().equals(players)) {
+            nonceWritePending = true;
+            nonces.keySet().retainAll(players);
+            for (String xuid : players) {
+                nonces.computeIfAbsent(xuid, ignored -> {
+                    byte[] nonce = new byte[8];
+                    NONCE_RANDOM.nextBytes(nonce);
+                    return HexFormat.of().formatHex(nonce);
+                });
+            }
+        }
+
+        if (nonceWritePending) {
+            writeSession();
+        } else {
+            checkMemberCount(roster.count());
+        }
+    }
+
+    private HttpResponse<String> readSession(String sessionId) throws SessionUpdateException {
+        HttpRequest request = HttpRequest.newBuilder()
+            .uri(URI.create(Constants.CREATE_SESSION.formatted(sessionId)))
             .header("Authorization", sessionAuthorization())
             .header("x-xbl-contract-version", "107")
             .GET()
             .build();
-
         try {
-            HttpResponse<String> createSessionResponse = httpClient.send(createSessionRequest, HttpResponse.BodyHandlers.ofString());
-            checkSessionApiRateLimit(createSessionResponse, "Xbox session membership read");
-            CreateSessionResponse sessionResponse = Constants.GSON.fromJson(createSessionResponse.body(), CreateSessionResponse.class);
-
-            if (sessionResponse == null) {
-                throw new SessionUpdateException("Failed to get session for nonces, joining will not work: sessionResponse is null");
-            }
-
-            boolean hasChanges = false;
-
-            // Collect active XUIDs from the session
-            Set<String> activeXuids = new HashSet<>();
-            for (SessionMember member : sessionResponse.members().values()) {
-                activeXuids.add(member.constants().get("system").xuid());
-            }
-
-            // Remove our own xuid
-            activeXuids.remove(sessionInfo.getXuid());
-
-            // Remove stale nonces
-            hasChanges = nonces.keySet().retainAll(activeXuids);
-
-            for (String xuid : activeXuids) {
-                if (!nonces.containsKey(xuid)) {
-                    // Generate a nonce
-                    byte[] bytes = new byte[8];
-                    NONCE_RANDOM.nextBytes(bytes);
-                    StringBuilder hex = new StringBuilder(16);
-                    for (byte b : bytes) {
-                        hex.append(String.format("%02x", b));
-                    }
-
-                    // Put the nonce
-                    nonces.put(xuid, hex.toString());
-
-                    logger.debug("Generated nonce for XUID " + xuid + ": " + hex);
-
-                    hasChanges = true;
-                }
-            }
-
-            // Only update the session properties if something changed
-            if (hasChanges) {
-                updateSession();
-            } else {
-                // Check member count even if nothing changed, so we can rotate if needed
-                checkMemberCount(sessionResponse.members().size());
-            }
+            return sendXboxRequest(request, HttpResponse.BodyHandlers.ofString());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new SessionUpdateException("Interrupted while reading Xbox session membership", e);
         } catch (IOException e) {
             throw new SessionUpdateException("Failed to read Xbox session membership", e);
+        }
+    }
+
+    private record Roster(Set<String> xuids, int count) { }
+
+    private static Roster readRoster(String body) throws SessionUpdateException {
+        JsonObject session;
+        try {
+            session = XboxResponse.JSON.fromJson(body, JsonObject.class);
+        } catch (JsonParseException e) {
+            throw new SessionUpdateException("Invalid Xbox session membership JSON");
+        }
+        JsonObject members = session == null ? null : XboxResponse.object(session.get("members"));
+        if (members == null) {
+            throw new SessionUpdateException("Xbox session response did not contain a membership object");
+        }
+        Set<String> xuids = new HashSet<>();
+        for (JsonElement entry : members.asMap().values()) {
+            JsonObject member = XboxResponse.object(entry);
+            JsonObject constants = member == null ? null : XboxResponse.object(member.get("constants"));
+            JsonObject system = constants == null ? null : XboxResponse.object(constants.get("system"));
+            String xuid = system == null ? null : XboxResponse.string(system.get("xuid"));
+            if (!isXuid(xuid)) {
+                throw new SessionUpdateException("Xbox session response contained an invalid member");
+            }
+            xuids.add(xuid);
+        }
+        return new Roster(xuids, members.size());
+    }
+
+    private static boolean isXuid(String xuid) {
+        if (xuid == null || !xuid.matches("[1-9][0-9]{0,19}")) {
+            return false;
+        }
+        try {
+            Long.parseUnsignedLong(xuid);
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
         }
     }
 
@@ -502,15 +529,15 @@ public class SessionManager extends SessionManagerCore {
     }
 
     @Override
-    protected void writeSession() throws SessionUpdateException {
-        String responseBody = super.updateSessionInternal(Constants.CREATE_SESSION.formatted(this.sessionInfo.getSessionId()), new CreateSessionRequest(this.sessionInfo, nonces));
-        try {
-            CreateSessionResponse sessionResponse = Constants.GSON.fromJson(responseBody, CreateSessionResponse.class);
+    protected synchronized void writeSession() throws SessionUpdateException {
+        nonceWritePending = true;
+        Roster roster = writeSession(getSessionId(), new CreateSessionRequest(sessionInfo, nonces));
+        nonceWritePending = false;
+        checkMemberCount(roster.count());
+    }
 
-            checkMemberCount(sessionResponse.members().size());
-        } catch (JsonParseException e) {
-            throw new SessionUpdateException("Failed to parse session response: " + e.getMessage());
-        }
+    private Roster writeSession(String sessionId, CreateSessionRequest request) throws SessionUpdateException {
+        return readRoster(updateSessionInternal(Constants.CREATE_SESSION.formatted(sessionId), request));
     }
 
     /**
@@ -519,50 +546,47 @@ public class SessionManager extends SessionManagerCore {
      * @param members The current number of session members
      */
     private void checkMemberCount(int members) {
-        if (members < Constants.ROTATE_MEMBER_COUNT || !rotating.compareAndSet(false, true)) {
+        if (members < Constants.ROTATE_MEMBER_COUNT || rotation != null) {
             return;
         }
 
         logger.info("Rotating session due to " + members + "/30 members");
-        scheduledThreadPool.execute(this::rotateSession);
+        rotation = new Rotation();
+        scheduleSessionTask(this::rotateSession, Duration.ZERO);
     }
 
     /**
      * Swap to a new session and activity handle without recreating the websocket or NetherNet connections
-     * Falls back to a full restart if this fails
+     * Keep the same staged session across retries, including when only its handle is missing.
      */
     private synchronized void rotateSession() {
+        if (!checkConnection()) {
+            scheduleSessionTask(this::rotateSession, sessionRetryDelay());
+            return;
+        }
+        Rotation staged = rotation;
+        String oldSessionId = getSessionId();
         try {
-            if (!checkConnection()) {
-                return;
+            String connectionId = sessionInfo.getConnectionId();
+            CreateSessionRequest replacement = new CreateSessionRequest(sessionInfo, Map.of());
+            if (!Objects.equals(connectionId, staged.writtenConnectionId) || !replacement.properties.equals(staged.writtenProperties)) {
+                writeSession(staged.sessionId, replacement);
+                staged.writtenConnectionId = connectionId;
+                staged.writtenProperties = replacement.properties;
             }
-
-            String oldSessionId = sessionInfo.getSessionId();
-            sessionInfo.setSessionId(UUID.randomUUID().toString());
-
-            // Nonces belong to the members of the old session
+            String handleId = createActivityHandle(staged.sessionId);
+            sessionInfo.publishReference(staged.sessionId, handleId);
             nonces.clear();
+            nonceWritePending = false;
+            rotation = null;
 
-            publishSession();
-
-            logger.info("Rotated session " + oldSessionId + " -> " + sessionInfo.getSessionId());
-
-            // Point the sub-sessions at the new session
-            for (SubSessionManager subSessionManager : subSessionManagers.values()) {
-                try {
-                    subSessionManager.publishSession();
-                } catch (SessionCreationException | SessionUpdateException e) {
-                    logger.error("Failed to move sub-session to the new session", e);
-                }
-            }
-
-            // Give players that are mid-join time to connect before closing the old session
-            scheduledThreadPool.schedule(() -> closeSession(oldSessionId), Constants.ROTATE_GRACE_PERIOD.toSeconds(), TimeUnit.SECONDS);
+            logger.info("Rotated Xbox LIVE broadcast session");
+            onSessionCreated();
+            requestMembershipUpdate();
+            scheduleSessionTask(() -> closeSession(oldSessionId), Constants.ROTATE_GRACE_PERIOD);
         } catch (SessionCreationException | SessionUpdateException e) {
-            logger.error("Failed to rotate session, restarting instead", e);
-            restart();
-        } finally {
-            rotating.set(false);
+            logger.warn("Session rotation pending: " + e.getMessage());
+            scheduleSessionTask(this::rotateSession, sessionRetryDelay(e));
         }
     }
 
@@ -571,7 +595,7 @@ public class SessionManager extends SessionManagerCore {
      *
      * @param sessionId The id of the session to close
      */
-    private void closeSession(String sessionId) {
+    private synchronized void closeSession(String sessionId) {
         try {
             Map<String, Object> properties = new HashMap<>();
             properties.put("system", new SessionSystemProperties(true));
@@ -583,10 +607,14 @@ public class SessionManager extends SessionManagerCore {
                 ));
             }
 
-            super.updateSessionInternal(Constants.CREATE_SESSION.formatted(sessionId), Map.of("properties", properties));
-            logger.debug("Closed old session " + sessionId);
+            int status = putSession(Constants.CREATE_SESSION.formatted(sessionId), Map.of("properties", properties)).statusCode();
+            if (status != 200 && status != 201 && status != 204 && status != 404 && status != 410) {
+                throw new SessionUpdateException("Xbox returned status " + status);
+            }
+            logger.debug("Old Xbox session is closed");
         } catch (SessionUpdateException e) {
-            logger.warn("Failed to close old session " + sessionId + ": " + e.getMessage());
+            logger.warn("Old Xbox session close pending: " + e.getMessage());
+            scheduleSessionTask(() -> closeSession(sessionId), sessionRetryDelay(e));
         }
     }
 
@@ -621,33 +649,40 @@ public class SessionManager extends SessionManagerCore {
     }
 
     /**
-     * Dump the current and last session responses to json files
+     * Write shareable summaries for the current session and last activity response.
      */
     public void dumpSession() {
         // Run off the calling thread as this makes web requests
-        scheduledThreadPool.execute(() -> {
+        scheduleSessionTask(() -> {
             try {
-                storageManager().lastSessionResponse(lastSessionResponse);
+                storageManager().lastSessionResponse(lastSessionResponse());
             } catch (IOException e) {
-                logger.error("Error dumping last session: " + e.getMessage());
+                logger.error("Error writing the last-session summary");
             }
 
-            HttpRequest createSessionRequest = HttpRequest.newBuilder()
-                    .uri(URI.create(Constants.CREATE_SESSION.formatted(this.sessionInfo.getSessionId())))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", getTokenHeader())
-                    .header("x-xbl-contract-version", "107")
-                    .GET()
-                    .build();
-
+            Map<String, Object> summary = new HashMap<>();
+            summary.put("membershipAvailable", false);
             try {
-                HttpResponse<String> createSessionResponse = httpClient.send(createSessionRequest, HttpResponse.BodyHandlers.ofString());
-
-                storageManager().currentSessionResponse(createSessionResponse.body());
-            } catch (IOException | InterruptedException e) {
-                logger.error("Error dumping current session: " + e.getMessage());
+                ensureSessionApiReady();
+                ExpandedSessionInfo.Publication published = publication();
+                if (published != null && published.handleId() != null) {
+                    HttpResponse<String> response = readSession(published.sessionId());
+                    summary.put("status", response.statusCode());
+                    checkSessionApiRateLimit(response, "Xbox session diagnostic read");
+                    if (response.statusCode() == 200) {
+                        summary.put("memberCount", readRoster(response.body()).count());
+                        summary.put("membershipAvailable", true);
+                    }
+                }
+            } catch (SessionUpdateException e) {
+                logger.debug("Current membership unavailable for the session summary: " + e.getMessage());
             }
-        });
+            try {
+                storageManager().currentSessionResponse(Constants.GSON.toJson(summary));
+            } catch (IOException e) {
+                logger.error("Error writing the current-session summary");
+            }
+        }, Duration.ZERO);
     }
 
     /**
@@ -738,14 +773,14 @@ public class SessionManager extends SessionManagerCore {
 
             messages.add("Primary Session:");
             messages.add(" - Gamertag: " + getGamertag());
-            messages.add("   Friends: " + socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS);
+            messages.add("   Friends: " + friendCount());
 
             if (!subSessionManagers.isEmpty()) {
                 messages.add("Sub-sessions: (" + subSessionManagers.size() + ")");
                 for (Map.Entry<String, SubSessionManager> subSession : subSessionManagers.entrySet()) {
                     messages.add(" - ID: " + subSession.getKey());
                     messages.add("   Gamertag: " + subSession.getValue().getGamertag());
-                    messages.add("   Friends: " + subSession.getValue().socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS);
+                    messages.add("   Friends: " + subSession.getValue().friendCount());
                 }
             } else {
                 messages.add("No sub-sessions");

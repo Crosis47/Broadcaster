@@ -81,7 +81,7 @@ public class StandaloneLoggerImpl extends SimpleTerminalConsole implements Logge
                 case "stop", "exit" -> System.exit(0);
                 case "restart" -> StandaloneMain.restart();
                 case "dumpsession" -> {
-                    info("Dumping session responses to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
+                    info("Writing shareable session summaries to 'lastSessionResponse.json' and 'currentSessionResponse.json'");
                     StandaloneMain.sessionManager.dumpSession();
                 }
                 case "accounts" -> {
@@ -104,7 +104,7 @@ public class StandaloneLoggerImpl extends SimpleTerminalConsole implements Logge
                     info("Available commands:");
                     info("exit - Exit the application");
                     info("restart - Restart the application");
-                    info("dumpsession - Dump the current session to json files");
+                    info("dumpsession - Write shareable session summaries");
                     info("accounts list - List sub-accounts");
                     info("accounts add <sub-session-id> - Add a sub-account");
                     info("accounts remove <sub-session-id> - Remove a sub-account");

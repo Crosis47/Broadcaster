@@ -1,5 +1,9 @@
 package com.rtm516.mcxboxbroadcast.core;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.models.ws.MessageType;
 import org.java_websocket.client.WebSocketClient;
@@ -12,16 +16,19 @@ import org.java_websocket.handshake.ServerHandshake;
 
 import java.io.IOException;
 import java.net.Socket;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
 /**
  * Handle the connection and authentication with the RTA websocket
  */
 public class RtaWebsocketClient extends WebSocketClient {
+    private static final int CONNECTION_SEQUENCE = 1;
+    private static final int FRIENDS_SEQUENCE = 2;
     private final SessionManagerCore sessionManager;
 
-    private String connectionId;
+    private volatile String connectionId;
+    private long connectionSubscription = -1;
+    private long friendsSubscription = -1;
     private final Logger logger;
     private final String xuid;
     private final CompletableFuture<String> connectionIdFuture;
@@ -73,7 +80,7 @@ public class RtaWebsocketClient extends WebSocketClient {
                 try {
                     socket.close();
                 } catch (IOException e) {
-                    logger.debug("Failed to close pending RTA socket: " + e.getMessage());
+                    logger.debug("Failed to close pending RTA socket (" + e.getClass().getSimpleName() + ")");
                 }
             }
         }
@@ -91,7 +98,7 @@ public class RtaWebsocketClient extends WebSocketClient {
         if (retired) {
             close();
         } else {
-            send("[1,1,\"https://sessiondirectory.xboxlive.com/connections/\"]");
+            send("[1," + CONNECTION_SEQUENCE + ",\"https://sessiondirectory.xboxlive.com/connections/\"]");
         }
     }
 
@@ -103,56 +110,98 @@ public class RtaWebsocketClient extends WebSocketClient {
      *
      * @param message The UTF-8 decoded message that was received.
      */
-    @SuppressWarnings("unchecked")
     @Override
     public void onMessage(String message) {
         if (retired) {
             return;
         }
 
-        // [Type, SequenceId, ...]
-        // Subscribe: [type, sequenceId, status, subscriptionId, data]
-        // Unsubscribe: [type, sequenceId, status]
-        // Event: [type, sequenceId, data]
-
-        // Handle the message
-        Object[] parts = Constants.GSON.fromJson(message, Object[].class);
-        MessageType type = MessageType.fromValue(((Double) parts[0]).intValue());
+        JsonArray frame;
+        try {
+            frame = XboxResponse.JSON.fromJson(message, JsonArray.class);
+        } catch (JsonParseException e) {
+            logger.debug("Ignoring malformed RTA frame");
+            return;
+        }
+        MessageType type = frame == null || frame.isEmpty()
+            ? null : MessageType.fromValue((int) XboxResponse.unsignedInt(frame.get(0)));
+        if (type == null) {
+            logger.debug("Ignoring RTA frame with an invalid type");
+            return;
+        }
         switch (type) {
-            case Subscribe:
-                logger.debug("RTA Websocket [" + connectionId + "] subscribed: " + message);
-                if (!connectionIdFuture.isDone() && parts.length > 4 && parts[4] instanceof Map<?, ?> subscription
-                    && subscription.get("ConnectionId") instanceof String id && !id.isBlank()) {
-                    // Let xbox know we want friend updates
-                    send("[1,2,\"https://social.xboxlive.com/users/xuid(" + this.xuid + ")/friends\"]");
-                    connectionId = id;
-                    connectionIdFuture.complete(id);
-                }
-                break;
-            case Unsubscribe:
-                logger.debug("RTA Websocket [" + connectionId + "] unsubscribed: " + message);
-                break;
-            case Event:
-                logger.debug("RTA Websocket [" + connectionId + "] event: " + message);
-                // Get data json object
-                Map<String, Object> data = (Map<String, Object>) parts[2];
-                if (data.getOrDefault("NotificationType", "").equals("IncomingFriendRequestCountChanged")) {
-                    logger.debug("RTA Websocket [" + connectionId + "] friend request: " + message);
-                    sessionManager.friendManager().acceptPendingFriendRequests();
-                }
-
-                // Check for a session update
-                if (data.containsKey("ncid")) {
+            case Subscribe -> receiveSubscription(frame);
+            case Event -> receiveEvent(frame);
+            case Resync -> {
+                if (frame.size() == 1 && connectionSubscription >= 0) {
                     sessionManager.onRtaSessionChanged(this);
                 }
+            }
+            case Unsubscribe -> {
+                // This client never sends an unsubscribe request.
+                logger.debug("Ignoring unsolicited RTA unsubscribe response");
+            }
+        }
+    }
 
-                break;
-            case Resync:
-                logger.debug("RTA Websocket [" + connectionId + "] resync: " + message);
-                break;
-            default:
-                logger.debug("RTA Websocket [" + connectionId + "] unknown: " + message);
-                break;
+    private void receiveSubscription(JsonArray frame) {
+        if (frame.size() < 3) {
+            return;
+        }
+        long sequence = XboxResponse.unsignedInt(frame.get(1));
+        long status = XboxResponse.unsignedInt(frame.get(2));
+        if (sequence != CONNECTION_SEQUENCE && sequence != FRIENDS_SEQUENCE) {
+            return;
+        }
+        if (status != 0) {
+            if (status >= 0) {
+                logger.debug("RTA subscription returned status " + status + " for sequence " + sequence);
+            }
+            return;
+        }
+        if (frame.size() != 5) {
+            return;
+        }
+        long subscription = XboxResponse.unsignedInt(frame.get(3));
+        if (subscription < 0) {
+            return;
+        }
+        if (sequence == CONNECTION_SEQUENCE && !connectionIdFuture.isDone() && frame.get(4).isJsonObject()) {
+            String id = XboxResponse.string(frame.get(4).getAsJsonObject().get("ConnectionId"));
+            if (id != null && id.matches("[!-~]+")) {
+                send("[1," + FRIENDS_SEQUENCE + ",\"https://social.xboxlive.com/users/xuid(" + xuid + ")/friends\"]");
+                connectionSubscription = subscription;
+                connectionId = id;
+                connectionIdFuture.complete(id);
+                logger.debug("Subscribed to Xbox session notifications");
+            }
+        } else if (sequence == FRIENDS_SEQUENCE && connectionSubscription >= 0
+            && friendsSubscription < 0 && subscription != connectionSubscription) {
+            friendsSubscription = subscription;
+            logger.debug("Subscribed to Xbox friend notifications");
+        }
+    }
+
+    private void receiveEvent(JsonArray frame) {
+        if (frame.size() != 3 || !frame.get(2).isJsonObject()) {
+            return;
+        }
+        long subscription = XboxResponse.unsignedInt(frame.get(1));
+        if (subscription < 0) {
+            return;
+        }
+        JsonObject data = frame.get(2).getAsJsonObject();
+        if (subscription == friendsSubscription
+            && "IncomingFriendRequestCountChanged".equals(XboxResponse.string(data.get("NotificationType")))) {
+            sessionManager.onRtaFriendChanged(this);
+        } else if (subscription == connectionSubscription) {
+            JsonElement ncid = data.get("ncid");
+            JsonElement taps = data.get("shoulderTaps");
+            String notificationId = XboxResponse.string(ncid);
+            if ((notificationId != null && !notificationId.isBlank()) || XboxResponse.unsignedInt(ncid) >= 0
+                || (taps != null && taps.isJsonArray())) {
+                sessionManager.onRtaSessionChanged(this);
+            }
         }
     }
 
@@ -162,11 +211,11 @@ public class RtaWebsocketClient extends WebSocketClient {
     @Override
     public void onClose(int code, String reason, boolean remote) {
         if (!connectionIdFuture.isDone()) {
-            connectionIdFuture.completeExceptionally(new Exception("RTA Websocket [" + connectionId + "] disconnected before connectionId was received"));
+            connectionIdFuture.completeExceptionally(new IOException("RTA WebSocket closed before subscription completed (" + code + ")"));
         }
 
         String reasonString = reason.isEmpty() && code == 1000 ? "Normal close" : reason;
-        logger.debug("RTA Websocket [" + connectionId + "] disconnected: " + reasonString + " (" + code + ")");
+        logger.debug("RTA WebSocket disconnected (" + code + ")");
         if (!retired) {
             sessionManager.onRtaClosed(this, code, reasonString);
         }
@@ -179,9 +228,9 @@ public class RtaWebsocketClient extends WebSocketClient {
     public void onError(Exception ex) {
         if (!retired) {
             if (ex instanceof IOException) {
-                logger.debug("RTA WebSocket transport error: " + logger.getStackTrace(ex));
+                logger.debug("RTA WebSocket transport error (" + ex.getClass().getSimpleName() + ")");
             } else {
-                logger.error("RTA WebSocket error: " + ex.getMessage(), ex);
+                logger.error("RTA WebSocket error (" + ex.getClass().getSimpleName() + ")");
             }
         }
     }

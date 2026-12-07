@@ -1,17 +1,24 @@
 package com.rtm516.mcxboxbroadcast.core;
 
+import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.models.session.JoinSessionRequest;
 import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 
+import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 
 /**
  * Simple manager to authenticate and create sessions on Xbox
  */
 public class SubSessionManager extends SessionManagerCore {
     private final SessionManager parent;
+    private ExpandedSessionInfo.Publication joinedPublication;
+    private ExpandedSessionInfo.Publication writtenMembership;
+    private ScheduledFuture<?> rejoinTask;
 
     /**
      * Create a new session manager for a sub-session
@@ -34,7 +41,8 @@ public class SubSessionManager extends SessionManagerCore {
 
     @Override
     public String getSessionId() {
-        return parent.sessionInfo().getSessionId();
+        ExpandedSessionInfo.Publication publication = parent.publication();
+        return publication == null ? null : publication.sessionId();
     }
 
     @Override
@@ -51,7 +59,58 @@ public class SubSessionManager extends SessionManagerCore {
     }
 
     @Override
-    protected void writeSession() throws SessionUpdateException {
-        super.updateSessionInternal(Constants.JOIN_SESSION.formatted(parent.sessionInfo().getHandleId()), new JoinSessionRequest(parent.sessionInfo()));
+    protected synchronized void writeSession() throws SessionUpdateException {
+        writeSession(parent.publication());
+    }
+
+    private void writeSession(ExpandedSessionInfo.Publication target) throws SessionUpdateException {
+        if (target == null || target.handleId() == null) {
+            throw new SessionUpdateException("Parent Xbox session has no confirmed activity handle");
+        }
+        updateSessionInternal(Constants.JOIN_SESSION.formatted(target.handleId()),
+            new JoinSessionRequest(target.xuid(), target.connectionId()));
+    }
+
+    @Override
+    protected synchronized void publishSession() throws SessionCreationException, SessionUpdateException {
+        ExpandedSessionInfo.Publication target = parent.publication();
+        if (target == null || !target.equals(writtenMembership)) {
+            writeSession(target);
+            writtenMembership = target;
+        }
+        createActivityHandle(target.sessionId());
+        joinedPublication = target;
+        writtenMembership = null;
+    }
+
+    synchronized void queueParentRejoin() {
+        if (initialized && rejoinTask == null && !Objects.equals(parent.publication(), joinedPublication)) {
+            rejoinTask = scheduleSessionTask(this::rejoinParent, Duration.ZERO);
+        }
+    }
+
+    private synchronized void rejoinParent() {
+        rejoinTask = null;
+        if (!initialized || Objects.equals(parent.publication(), joinedPublication)) {
+            return;
+        }
+        try {
+            publishSession();
+            queueParentRejoin();
+        } catch (SessionCreationException | SessionUpdateException e) {
+            logger.warn("Xbox sub-session rejoin pending: " + e.getMessage());
+            rejoinTask = scheduleSessionTask(this::rejoinParent, sessionRetryDelay(e));
+        }
+    }
+
+    @Override
+    public void shutdown() {
+        super.shutdown();
+        synchronized (this) {
+            if (rejoinTask != null) {
+                rejoinTask.cancel(false);
+                rejoinTask = null;
+            }
+        }
     }
 }

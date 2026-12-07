@@ -1,13 +1,13 @@
 package com.rtm516.mcxboxbroadcast.core;
 
 import com.github.mizosoft.methanol.Methanol;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.models.session.Connection;
 import com.rtm516.mcxboxbroadcast.core.models.session.CreateHandleRequest;
-import com.rtm516.mcxboxbroadcast.core.models.session.CreateHandleResponse;
 import com.rtm516.mcxboxbroadcast.core.models.session.JoinSessionRequest;
 import com.rtm516.mcxboxbroadcast.core.models.session.SessionRef;
 import com.rtm516.mcxboxbroadcast.core.models.privacy.PrivacySettingsResponse;
@@ -41,6 +41,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 
 /**
@@ -50,6 +51,8 @@ public abstract class SessionManagerCore {
     private static final Duration RTA_RENEWAL_INTERVAL = Duration.ofMinutes(90);
     private static final Duration RTA_RENEWAL_RETRY = Duration.ofMinutes(1);
     private static final Duration STABLE_CONNECTION = Duration.ofMinutes(1);
+    private static final Duration SESSION_WRITE_RETRY = Duration.ofSeconds(2);
+    private static final int DEFAULT_PRESENCE_HEARTBEAT = 300;
     private static final long MAX_RECOVERY_DELAY_MILLIS = 60_000;
 
     private final AuthManager authManager;
@@ -61,9 +64,9 @@ public abstract class SessionManagerCore {
     private final NotificationManager notificationManager;
     private final GalleryManager galleryManager;
 
-    private RtaWebsocketClient rtaWebsocket;
+    private volatile RtaWebsocketClient rtaWebsocket;
     protected ExpandedSessionInfo sessionInfo;
-    protected String lastSessionResponse;
+    private volatile String lastSessionResponse = "{}";
 
     protected volatile boolean initialized;
 
@@ -77,6 +80,10 @@ public abstract class SessionManagerCore {
     // enqueue work without taking it. Shutdown can cancel the worker before waiting for the monitor.
     private volatile ScheduledFuture<?> lifecycleTask;
     private ScheduledFuture<?> showcaseTask;
+    private ScheduledFuture<?> presenceTask;
+    private ScheduledFuture<?> membershipTask;
+    private final AtomicBoolean membershipNoticeQueued = new AtomicBoolean();
+    private boolean membershipPending;
     private volatile boolean stopped;
     private long lifecycleGeneration;
     private long renewalDeadline;
@@ -188,7 +195,7 @@ public abstract class SessionManagerCore {
 
         getAuthManager();
 
-        logger.info("Successfully authenticated as " + getGamertag() + " (" + getXuid() + ") with " + socialSummary().targetFriendCount() + "/" + Constants.MAX_FRIENDS + " friends");
+        logger.info("Successfully authenticated as " + getGamertag() + " (" + getXuid() + "). Friends: " + friendCount());
 
         if (sessionInfo != null) {
             if (sessionInfo.getHostName().isEmpty()) {
@@ -246,6 +253,7 @@ public abstract class SessionManagerCore {
             healthySince = nanoTime();
             if (connectionsHealthy()) {
                 scheduleLifecycle(RTA_RENEWAL_INTERVAL);
+                scheduleMembershipUpdate(sessionApiCooldown());
             } else {
                 requestRecovery(false, null);
             }
@@ -338,18 +346,26 @@ public abstract class SessionManagerCore {
      */
     protected void publishSession() throws SessionCreationException, SessionUpdateException {
         ensureSessionApiReady();
-
-        // Push the session information to the session directory
         writeSession();
+        String sessionId = getSessionId();
+        String handleId = createActivityHandle(sessionId);
+        if (sessionInfo != null) {
+            sessionInfo.publishReference(sessionId, handleId);
+        }
+    }
 
-        // Create the session handle request
+    final String lastSessionResponse() {
+        return lastSessionResponse;
+    }
+
+    final String createActivityHandle(String sessionId) throws SessionCreationException, SessionUpdateException {
         CreateHandleRequest createHandleContent = new CreateHandleRequest(
             1,
             "activity",
             new SessionRef(
                 Constants.SERVICE_CONFIG_ID,
                 Constants.TEMPLATE_NAME,
-                getSessionId()
+                sessionId
             )
         );
 
@@ -365,13 +381,13 @@ public abstract class SessionManagerCore {
                 .POST(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(createHandleContent)))
                 .build();
         } catch (JsonParseException e) {
-            throw new SessionCreationException("Unable to create session handle, error parsing json: " + e.getMessage());
+            throw new SessionCreationException("Unable to encode the Xbox activity handle request");
         }
 
         // Read the handle response
         HttpResponse<String> createHandleResponse;
         try {
-            createHandleResponse = httpClient.send(createHandleRequest, HttpResponse.BodyHandlers.ofString());
+            createHandleResponse = sendXboxRequest(createHandleRequest, HttpResponse.BodyHandlers.ofString());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new SessionCreationException("Interrupted while creating the Xbox activity handle", e);
@@ -379,25 +395,30 @@ public abstract class SessionManagerCore {
             throw new SessionCreationException("Unable to create the Xbox activity handle", e);
         }
 
+        int status = createHandleResponse.statusCode();
+        lastSessionResponse = Constants.GSON.toJson(Map.of("status", status, "handleConfirmed", false));
         checkSessionApiRateLimit(createHandleResponse, "Xbox activity handle creation");
-        lastSessionResponse = createHandleResponse.body();
+        if (status != 200 && status != 201) {
+            throw new SessionCreationException("Unable to create Xbox activity handle, got status " + status);
+        }
 
-        // Check to make sure the handle was created
-        if (createHandleResponse.statusCode() != 200 && createHandleResponse.statusCode() != 201) {
-            logger.debug("Failed to create session handle '"  + lastSessionResponse + "' (" + createHandleResponse.statusCode() + ")");
-            throw new SessionCreationException("Unable to create session handle, got status " + createHandleResponse.statusCode() + " trying to create: " + createHandleResponse.body());
+        String id;
+        try {
+            JsonObject body = XboxResponse.JSON.fromJson(createHandleResponse.body(), JsonObject.class);
+            id = body == null ? null : XboxResponse.string(body.get("id"));
+        } catch (JsonParseException e) {
+            throw new SessionCreationException("Invalid Xbox activity handle response");
         }
-        if (this.sessionInfo != null) {
-            try {
-                CreateHandleResponse parsedResponse = Constants.GSON.fromJson(createHandleResponse.body(), CreateHandleResponse.class);
-                if (parsedResponse == null || parsedResponse.id() == null) {
-                    throw new SessionCreationException("Xbox activity response did not contain a handle ID");
-                }
-                sessionInfo.setHandleId(parsedResponse.id());
-            } catch (JsonParseException e) {
-                throw new SessionCreationException("Unable to parse Xbox activity handle response", e);
-            }
+        if (id == null || !id.matches("[A-Za-z0-9_-]+")) {
+            throw new SessionCreationException("Xbox activity response did not contain a usable handle ID");
         }
+        lastSessionResponse = Constants.GSON.toJson(Map.of("status", status, "handleConfirmed", true));
+        return id;
+    }
+
+    <T> HttpResponse<T> sendXboxRequest(HttpRequest request, HttpResponse.BodyHandler<T> handler)
+            throws IOException, InterruptedException {
+        return httpClient.send(request, handler);
     }
 
     /**
@@ -425,6 +446,15 @@ public abstract class SessionManagerCore {
      * @throws SessionUpdateException If the update fails
      */
     protected String updateSessionInternal(String url, Object data) throws SessionUpdateException {
+        HttpResponse<String> response = putSession(url, data);
+        int status = response.statusCode();
+        if (status != 200 && status != 201) {
+            throw new SessionUpdateException("Unable to update Xbox session, got status " + status);
+        }
+        return response.body();
+    }
+
+    final HttpResponse<String> putSession(String url, Object data) throws SessionUpdateException {
         ensureSessionApiReady();
         HttpRequest createSessionRequest;
         try {
@@ -436,12 +466,12 @@ public abstract class SessionManagerCore {
                 .PUT(HttpRequest.BodyPublishers.ofString(Constants.GSON.toJson(data)))
                 .build();
         } catch (JsonParseException e) {
-            throw new SessionUpdateException("Unable to update session information, error parsing json: " + e.getMessage());
+            throw new SessionUpdateException("Unable to encode Xbox session information");
         }
 
         HttpResponse<String> createSessionResponse;
         try {
-            createSessionResponse = httpClient.send(createSessionRequest, HttpResponse.BodyHandlers.ofString());
+            createSessionResponse = sendXboxRequest(createSessionRequest, HttpResponse.BodyHandlers.ofString());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new SessionUpdateException("Interrupted while writing the Xbox session", e);
@@ -450,12 +480,7 @@ public abstract class SessionManagerCore {
         }
 
         checkSessionApiRateLimit(createSessionResponse, "Xbox session write");
-        if (createSessionResponse.statusCode() != 200 && createSessionResponse.statusCode() != 201) {
-            logger.info("Got update session response: " + createSessionResponse.body());
-            throw new SessionUpdateException("Unable to update session information, got status " + createSessionResponse.statusCode() + " trying to update: " + createSessionResponse.body());
-        }
-
-        return createSessionResponse.body();
+        return createSessionResponse;
     }
 
     /** Fallback watchdog, called at the existing session update interval. */
@@ -474,7 +499,7 @@ public abstract class SessionManagerCore {
         executeSessionTask(() -> {
             synchronized (this) {
                 if (initialized && !stopped && websocket == rtaWebsocket) {
-                    logger.debug("Recovering after RTA close " + code + " " + reason);
+                    logger.debug("Recovering after RTA close " + code);
                     requestRecovery(false, null);
                 }
             }
@@ -492,22 +517,64 @@ public abstract class SessionManagerCore {
     }
 
     void onRtaSessionChanged(RtaWebsocketClient websocket) {
+        if (websocket != rtaWebsocket || stopped || !membershipNoticeQueued.compareAndSet(false, true)) {
+            return;
+        }
         executeSessionTask(() -> {
             synchronized (this) {
-                if (!initialized || stopped || recovering || websocket != rtaWebsocket || !sessionApiCooldown().isZero()) {
-                    return;
-                }
-
-                try {
-                    // Read current membership even if RTA was renewed after the notification arrived.
-                    updateNonces();
-                } catch (SessionRateLimitException e) {
-                    logger.debug("Session membership update deferred for " + retrySeconds(sessionApiCooldown()) + " seconds");
-                } catch (SessionUpdateException e) {
-                    logger.error("Failed to update session nonces", e);
-                }
+                membershipNoticeQueued.set(false);
+                requestMembershipUpdate();
             }
         });
+    }
+
+    void onRtaFriendChanged(RtaWebsocketClient websocket) {
+        executeSessionTask(() -> {
+            if (websocket == rtaWebsocket && !stopped) {
+                friendManager().acceptPendingFriendRequests();
+            }
+        });
+    }
+
+    final synchronized void requestMembershipUpdate() {
+        membershipPending = true;
+        scheduleMembershipUpdate(sessionApiCooldown());
+    }
+
+    private void scheduleMembershipUpdate(Duration delay) {
+        if (membershipPending && initialized && !recovering && membershipTask == null) {
+            membershipTask = scheduleSessionTask(this::reconcileMembership, delay);
+        }
+    }
+
+    private synchronized void reconcileMembership() {
+        membershipTask = null;
+        if (stopped || !membershipPending || recovering) {
+            return;
+        }
+        if (!checkConnection()) {
+            scheduleMembershipUpdate(sessionApiCooldown());
+            return;
+        }
+        try {
+            updateNonces();
+            membershipPending = false;
+        } catch (SessionUpdateException e) {
+            Duration delay = sessionRetryDelay(e);
+            logLifecycleFailure("Session membership refresh failed, retrying in " + retrySeconds(delay) + " seconds", e);
+            scheduleMembershipUpdate(delay);
+        }
+    }
+
+    final ScheduledFuture<?> scheduleSessionTask(Runnable task, Duration delay) {
+        if (!stopped) {
+            try {
+                return scheduledThread().schedule(task, delayNanos(delay), TimeUnit.NANOSECONDS);
+            } catch (RejectedExecutionException ignored) {
+                // The session's executor has been shut down.
+            }
+        }
+        return null;
     }
 
     private void executeSessionTask(Runnable task) {
@@ -684,6 +751,17 @@ public abstract class SessionManagerCore {
         recovering = false;
         fullRecoveryRequired = false;
         refreshShowcase = false;
+        membershipPending |= !targeted;
+        scheduleMembershipUpdate(sessionApiCooldown());
+    }
+
+    final Duration sessionRetryDelay(Exception e) {
+        Duration delay = sessionRetryDelay();
+        return e instanceof SessionRateLimitException limit ? longerDelay(delay, limit.retryAfter()) : delay;
+    }
+
+    final Duration sessionRetryDelay() {
+        return longerDelay(SESSION_WRITE_RETRY, sessionApiCooldown());
     }
 
     private static Duration longerDelay(Duration first, Duration second) {
@@ -705,9 +783,9 @@ public abstract class SessionManagerCore {
             return;
         }
         if (cause instanceof IOException || cause instanceof ReadTimeoutException) {
-            logger.debug(logger.getStackTrace(cause));
+            logger.debug("NetherNet signaling disconnected (" + cause.getClass().getSimpleName() + ")");
         } else {
-            logger.error("NetherNet signaling transport failed", cause);
+            logger.error("NetherNet signaling transport failed (" + cause.getClass().getSimpleName() + ")");
         }
     }
 
@@ -717,10 +795,12 @@ public abstract class SessionManagerCore {
 
     private void logLifecycleFailure(String message, Exception failure) {
         if (failure instanceof RuntimeException) {
-            logger.error(message, failure);
+            logger.error(message + " (" + failure.getClass().getSimpleName() + ")");
         } else {
             logger.warn(message + " (" + failure.getMessage() + ")");
-            logger.debug(logger.getStackTrace(failure));
+            if (failure.getCause() != null) {
+                logger.debug("Underlying failure: " + failure.getCause().getClass().getSimpleName());
+            }
         }
     }
 
@@ -738,11 +818,13 @@ public abstract class SessionManagerCore {
         }
 
         sessionInfo.setConnectionId(replacement.getConnectionId());
+        sessionInfo.publishReference(sessionInfo.getSessionId(), sessionInfo.getHandleId());
         rtaWebsocket = replacement;
         logger.debug("Renewed the RTA WebSocket");
         try {
             ensureRunning();
             onSessionCreated();
+            requestMembershipUpdate();
         } finally {
             previous.retire();
         }
@@ -770,7 +852,7 @@ public abstract class SessionManagerCore {
     final String sessionAuthorization() throws SessionUpdateException {
         String authorization;
         try {
-            authorization = xboxAuthorization();
+            authorization = getTokenHeader();
         } catch (Exception e) {
             checkAuthFailure(e, "Xbox session authentication");
             throw new SessionUpdateException("Unable to get Xbox session authorization", e);
@@ -821,7 +903,7 @@ public abstract class SessionManagerCore {
     }
 
     private synchronized void recordSessionApiLimit(SessionRateLimitException limit) {
-        Duration delay = longerDelay(Duration.ofSeconds(2), limit.retryAfter());
+        Duration delay = longerDelay(SESSION_WRITE_RETRY, limit.retryAfter());
         if (delay.compareTo(sessionApiCooldown()) > 0) {
             sessionApiDeadline = nanoTime() + delayNanos(delay);
             sessionApiLimited = true;
@@ -991,6 +1073,14 @@ public abstract class SessionManagerCore {
             if (showcaseTask != null) {
                 showcaseTask.cancel(true);
             }
+            if (membershipTask != null) {
+                membershipTask.cancel(false);
+                membershipTask = null;
+            }
+            if (presenceTask != null) {
+                presenceTask.cancel(false);
+                presenceTask = null;
+            }
             if (lifecycleTask != null) {
                 lifecycleTask.cancel(false);
                 lifecycleTask = null;
@@ -1015,36 +1105,45 @@ public abstract class SessionManagerCore {
     /**
      * Update the presence of the current user on Xbox LIVE
      */
-    protected void updatePresence() {
-        HttpRequest updatePresenceRequest = HttpRequest.newBuilder()
-            .uri(URI.create(Constants.USER_PRESENCE.formatted(getXuid())))
-            .header("Content-Type", "application/json")
-            .header("Authorization", getTokenHeader())
-            .header("x-xbl-contract-version", "3")
-            .POST(HttpRequest.BodyPublishers.ofString("{\"state\": \"active\"}"))
-            .build();
-
-        int heartbeatAfter = 300;
+    protected synchronized void updatePresence() {
+        if (stopped) {
+            return;
+        }
+        int heartbeatAfter = DEFAULT_PRESENCE_HEARTBEAT;
+        boolean updated = false;
         try {
-            HttpResponse<Void> updatePresenceResponse = httpClient.send(updatePresenceRequest, HttpResponse.BodyHandlers.discarding());
+            HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(Constants.USER_PRESENCE.formatted(getXuid())))
+                .header("Content-Type", "application/json")
+                .header("Authorization", getTokenHeader())
+                .header("x-xbl-contract-version", "3")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"state\": \"active\"}"))
+                .build();
+            HttpResponse<Void> response = sendXboxRequest(request, HttpResponse.BodyHandlers.discarding());
 
-            if (updatePresenceResponse.statusCode() != 200) {
-                logger.error("Failed to update presence, got status " + updatePresenceResponse.statusCode());
+            if (response.statusCode() != 200) {
+                logger.error("Failed to update presence, got status " + response.statusCode());
             } else {
-                // Read X-Heartbeat-After header to get the next time we should update presence
-                try {
-                    heartbeatAfter = Integer.parseInt(updatePresenceResponse.headers().firstValue("X-Heartbeat-After").orElse("300"));
-                } catch (NumberFormatException e) {
-                    logger.debug("Failed to parse heartbeat after header, using default of 300");
+                updated = true;
+                long requestedDelay = response.headers().firstValueAsLong("X-Heartbeat-After").orElse(DEFAULT_PRESENCE_HEARTBEAT);
+                if (requestedDelay > 0 && requestedDelay <= Integer.MAX_VALUE) {
+                    heartbeatAfter = (int) requestedDelay;
                 }
             }
-        } catch (IOException | InterruptedException e) {
-            logger.error("Failed to update presence", e);
+        } catch (NumberFormatException e) {
+            logger.debug("Invalid presence heartbeat delay, using " + DEFAULT_PRESENCE_HEARTBEAT + " seconds");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        } catch (IOException | RuntimeException e) {
+            logger.error("Failed to update presence (" + e.getClass().getSimpleName() + ")");
         }
 
-        // Schedule the next presence update
-        logger.debug("Presence update successful, scheduling presence update in " + heartbeatAfter + " seconds");
-        scheduledThread().schedule(this::updatePresence, heartbeatAfter, TimeUnit.SECONDS);
+        presenceTask = scheduleSessionTask(this::updatePresence, Duration.ofSeconds(heartbeatAfter));
+        if (presenceTask != null) {
+            logger.debug((updated ? "Presence updated, next heartbeat in " : "Retrying presence update in ")
+                + heartbeatAfter + " seconds");
+        }
     }
 
     /**
@@ -1052,20 +1151,36 @@ public abstract class SessionManagerCore {
      * @return The current social summary
      */
     public SocialSummaryResponse socialSummary() {
-        HttpRequest socialSummaryRequest = HttpRequest.newBuilder()
-            .uri(Constants.SOCIAL_SUMMARY)
-            .header("Authorization", getTokenHeader())
-            .header("x-xbl-contract-version", "3")
-            .GET()
-            .build();
-
         try {
-            return Constants.GSON.fromJson(httpClient.send(socialSummaryRequest, HttpResponse.BodyHandlers.ofString()).body(), SocialSummaryResponse.class);
-        } catch (JsonParseException | IOException | InterruptedException e) {
-            logger.error("Unable to get current friend count", e);
+            HttpRequest request = HttpRequest.newBuilder()
+                .uri(Constants.SOCIAL_SUMMARY)
+                .header("Authorization", getTokenHeader())
+                .header("x-xbl-contract-version", "3")
+                .GET()
+                .build();
+            HttpResponse<String> response = sendXboxRequest(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                JsonObject summary = XboxResponse.JSON.fromJson(response.body(), JsonObject.class);
+                long count = summary == null ? -1 : XboxResponse.unsignedInt(summary.get("targetFriendCount"));
+                if (count >= 0 && count <= Integer.MAX_VALUE) {
+                    return XboxResponse.JSON.fromJson(summary, SocialSummaryResponse.class);
+                }
+                logger.warn("Xbox social summary did not contain a valid friend count");
+            } else {
+                logger.warn("Unable to get current friend count, got status " + response.statusCode());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IOException | RuntimeException e) {
+            logger.warn("Unable to get current friend count (" + e.getClass().getSimpleName() + ")");
         }
 
         return new SocialSummaryResponse(-1, -1, -1, false, false, false, false, "", -1, false, -1, -1, -1, "");
+    }
+
+    final String friendCount() {
+        int count = socialSummary().targetFriendCount();
+        return count < 0 ? "unavailable" : count + "/" + Constants.MAX_FRIENDS;
     }
 
     /**
@@ -1082,24 +1197,26 @@ public abstract class SessionManagerCore {
         try {
             HttpResponse<String> response = httpClient.send(privacySettingsRequest, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
-                logger.debug("Unable to check privacy settings, got status " + response.statusCode() + ": " + response.body());
+                logger.debug("Unable to check privacy settings, got status " + response.statusCode());
                 return;
             }
 
             PrivacySettingsResponse settings = Constants.GSON.fromJson(response.body(), PrivacySettingsResponse.class);
             if (settings == null || settings.settings() == null) {
-                logger.debug("Unable to check privacy settings, unexpected response: " + response.body());
+                logger.debug("Unable to check privacy settings, unexpected response");
                 return;
             }
 
             for (PrivacySettingsResponse.Setting setting : settings.settings()) {
-                if ("SharePresence".equals(setting.setting()) && "Blocked".equals(setting.value())) {
+                if (setting != null && "SharePresence".equals(setting.setting()) && "Blocked".equals(setting.value())) {
                     logger.warn("The privacy setting 'Others can see if you're online' is set to 'Only Me' for " + getGamertag() + ", friends will not see the session in their friends list");
                     logger.warn("Change it to 'Everyone' or 'Friends' at https://www.xbox.com/user/settings/privacy-and-safety");
                 }
             }
-        } catch (JsonParseException | IOException | InterruptedException e) {
-            logger.debug("Unable to check privacy settings: " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (JsonParseException | IOException e) {
+            logger.debug("Unable to check privacy settings (" + e.getClass().getSimpleName() + ")");
         }
     }
 
