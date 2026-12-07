@@ -3,9 +3,10 @@ package com.rtm516.mcxboxbroadcast.core.storage;
 import java.io.File;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.Objects;
 import java.util.regex.Pattern;
 
-public interface StorageManager {
+public interface StorageManager extends AutoCloseable {
     String cache() throws IOException;
     void cache(String data) throws IOException;
 
@@ -28,6 +29,10 @@ public interface StorageManager {
 
     PlayerHistoryStorage playerHistory();
 
+    @Override
+    default void close() throws IOException {
+    }
+
     static void validateSubSessionId(String id) throws IOException {
         if (id == null || id.isBlank() || id.endsWith(".") || id.endsWith(" ")
                 || InvalidId.CHARACTER.matcher(id).find() || InvalidId.DEVICE.matcher(id).matches()) {
@@ -48,5 +53,24 @@ public interface StorageManager {
         Instant lastSeen(String xuid) throws IOException;
         void lastSeen(String xuid, Instant lastSeen) throws IOException;
         void clear(String xuid) throws IOException;
+
+        /** Start tracking a friend on first observation without overwriting existing activity. */
+        default Instant observe(String xuid, Instant now) throws IOException {
+            synchronized (this) {
+                Instant lastSeen = lastSeen(xuid);
+                if (lastSeen == null) {
+                    lastSeen(xuid, now);
+                }
+                return lastSeen;
+            }
+        }
+
+        default void clearIfLastSeen(String xuid, Instant expected) throws IOException {
+            synchronized (this) {
+                if (expected != null && Objects.equals(lastSeen(xuid), expected)) {
+                    clear(xuid);
+                }
+            }
+        }
     }
 }

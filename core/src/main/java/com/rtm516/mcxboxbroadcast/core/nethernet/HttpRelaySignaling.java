@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -81,6 +82,7 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
 
     private final Map<OfferKey, PendingOffer> pendingOffers = new HashMap<>();
     private final Set<NetherNetHTTPClientSignaling> activeRelays = new HashSet<>();
+    private final Set<FutureTask<Void>> activityChecks = new HashSet<>();
 
     public HttpRelaySignaling(long localNetworkId, String xboxToken, InetSocketAddress target, StorageManager.PlayerHistoryStorage playerHistory, boolean allowIpv6, Logger logger) {
         this(localNetworkId, xboxToken, target, playerHistory, allowIpv6, logger, (relay, cause) -> {});
@@ -90,7 +92,7 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
      * @param localNetworkId The local Network ID to use
      * @param xboxToken The Minecraft Bedrock Session authorization header ('MCToken ***')
      * @param target The server to relay offers to
-     * @param playerHistory The player history to record joins in
+     * @param playerHistory The player history to record validated relay activity in
      * @param allowIpv6 Whether to relay IPv6 candidates to the target server
      * @param logger The logger to use
      * @param disconnectListener Notified once when the transport fails unexpectedly
@@ -335,9 +337,25 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
             logger.error("Failed to send answer for " + offer.key, e);
             return;
         }
-        if (!closed) {
+        synchronized (transportLock) {
+            if (closed) {
+                return;
+            }
+            Instant answeredAt = Instant.now();
             // Identity validation can fetch signing keys. Keep it off the signaling loop.
-            CompletableFuture.runAsync(() -> recordJoin(offer));
+            FutureTask<Void> check = new FutureTask<>(() -> {
+                recordRelayedActivity(offer, answeredAt);
+                return null;
+            }) {
+                @Override
+                protected void done() {
+                    synchronized (transportLock) {
+                        activityChecks.remove(this);
+                    }
+                }
+            };
+            activityChecks.add(check);
+            CompletableFuture.runAsync(check);
         }
     }
 
@@ -368,11 +386,11 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
     }
 
     /**
-     * Update the player's last seen time using the identity in their offer
+     * Record a relayed answer for a validated offer identity.
      *
      * @param offer The offer that was relayed
      */
-    private void recordJoin(PendingOffer offer) {
+    private void recordRelayedActivity(PendingOffer offer, Instant answeredAt) {
         if (closed) {
             return;
         }
@@ -381,10 +399,14 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
             JwtClaims claims = IdentityUtils.validateSdp(offer.sdp);
             String xuid = claims.getStringClaimValue("xid");
             String gamertag = claims.getStringClaimValue("xname");
+            if (xuid == null || !xuid.matches("[1-9][0-9]{0,19}")) {
+                return;
+            }
+            Long.parseUnsignedLong(xuid);
 
             synchronized (transportLock) {
                 if (!closed) {
-                    playerHistory.lastSeen(xuid, Instant.now());
+                    playerHistory.lastSeen(xuid, answeredAt);
                     logger.info("Relayed bedrock client " + gamertag + " (" + xuid + ") to target server.");
                 }
             }
@@ -404,6 +426,9 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
                 return false;
             }
             closed = true;
+            for (FutureTask<Void> check : List.copyOf(activityChecks)) {
+                check.cancel(true);
+            }
         }
         try {
             if (offerLoop.inEventLoop()) {

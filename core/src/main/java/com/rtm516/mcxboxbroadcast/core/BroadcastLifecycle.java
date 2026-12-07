@@ -22,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -190,7 +191,7 @@ public final class BroadcastLifecycle {
 
     public final class Generation {
         private final SessionManager manager;
-        private final Object closeLock = new Object();
+        private final ReentrantLock closeLock = new ReentrantLock();
         private SessionInfo details;
         private ScheduledFuture<?> task;
         private CompletableFuture<?> probe;
@@ -257,20 +258,27 @@ public final class BroadcastLifecycle {
         }
 
         private void close(boolean interrupt) {
-            synchronized (closeLock) {
+            if (interrupt) {
+                closeLock.lock();
+            } else if (!closeLock.tryLock()) {
+                // The external stop is already waiting for this startup worker to return.
+                return;
+            }
+            try {
                 synchronized (this) {
-                    if (!active) {
-                        return;
-                    }
-                    active = false;
-                    if (task != null) {
-                        task.cancel(interrupt);
-                    }
-                    if (probe != null) {
-                        probe.cancel(true);
+                    if (active) {
+                        active = false;
+                        if (task != null) {
+                            task.cancel(interrupt);
+                        }
+                        if (probe != null) {
+                            probe.cancel(true);
+                        }
                     }
                 }
                 manager.shutdown();
+            } finally {
+                closeLock.unlock();
             }
         }
     }

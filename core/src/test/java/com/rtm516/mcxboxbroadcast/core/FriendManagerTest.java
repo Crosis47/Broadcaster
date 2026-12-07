@@ -5,25 +5,34 @@ import com.rtm516.mcxboxbroadcast.core.SessionLifecycleTest.TestClock;
 import com.rtm516.mcxboxbroadcast.core.SessionLifecycleTest.TestLogger;
 import com.rtm516.mcxboxbroadcast.core.SessionLifecycleTest.XboxScript;
 import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
+import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
+import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.XboxFriendsException;
 import com.rtm516.mcxboxbroadcast.core.notifications.EmptyNotificationManager;
 import com.rtm516.mcxboxbroadcast.core.storage.AuthCacheFixture;
+import com.rtm516.mcxboxbroadcast.core.storage.FileStorageManager;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -128,6 +137,7 @@ class FriendManagerTest {
     @Test
     void lateAddCannotConsumeAnExplicitRemove() throws Exception {
         try (var account = new Account(directory)) {
+            account.history.players.put("123", OLD_ACTIVITY);
             account.xbox.add(200, EMPTY);
             account.friends.get();
             account.xbox.add(200, ADDED);
@@ -160,6 +170,8 @@ class FriendManagerTest {
     @Test
     void pendingPollAndLateRelationshipReadCannotOverrideExplicitRemoval() throws Exception {
         try (var account = new Account(directory)) {
+            account.history.players.put("123", OLD_ACTIVITY);
+            account.history.players.put("124", OLD_ACTIVITY);
             account.xbox.add(200, FRIENDS);
             account.xbox.add(204, "");
             account.xbox.onNextSend = () -> account.friends.remove("123", "Player");
@@ -210,6 +222,7 @@ class FriendManagerTest {
     @Test
     void repeatedRateLimitsAreBoundedAndAddAndRemoveKeepIndependentDeadlines() {
         try (var account = new Account(directory)) {
+            account.history.players.put("124", OLD_ACTIVITY);
             account.xbox.add(429, "", "Retry-After", "5");
             account.friends.add("123", "Player");
             account.runReady();
@@ -367,6 +380,7 @@ class FriendManagerTest {
     @Test
     void stoppedRequesterCannotRunItsQueuedParentSideAdd() throws Exception {
         try (var account = new Account(directory)) {
+            account.history.players.put("124", OLD_ACTIVITY);
             var child = new SubSessionManager("child", account, account.storageManager(), null, account.logger());
             account.xbox.add(200, "{\"isFriend\":false}");
             assertTrue(account.friends.addIfRequired("123", "Child", child));
@@ -378,6 +392,238 @@ class FriendManagerTest {
             assertEquals(List.of("GET", "DELETE"), account.methods());
             assertEquals(List.of("clear 124"), account.history.changes);
         }
+    }
+
+    @Test
+    void partialExpirySurvivesRestartAndClearsOnlyAfterTheRemainingRemoval() throws Exception {
+        try (var account = realAccount()) {
+            account.storageManager().subSessions("[\"child\"]");
+            account.loadAccounts(friendConfig());
+            var history = account.storageManager().playerHistory();
+            history.lastSeen("123", OLD_ACTIVITY);
+            account.xbox.add(200, FRIENDS);
+            account.child.xbox.add(200, FRIENDS);
+            account.xbox.add(204, "");
+            account.child.xbox.add(403, "");
+            account.expireFriends();
+            account.runReady();
+            assertEquals(List.of("GET", "DELETE"), account.methods());
+            assertEquals(List.of("GET", "DELETE"), account.child.methods());
+            assertEquals(OLD_ACTIVITY, history.lastSeen("123"));
+        }
+
+        try (var account = realAccount()) {
+            account.loadAccounts(friendConfig());
+            var history = account.storageManager().playerHistory();
+            assertEquals(OLD_ACTIVITY, history.lastSeen("123"));
+            account.xbox.add(200, EMPTY);
+            account.child.xbox.add(200, FRIENDS);
+            account.child.xbox.add(204, "");
+            account.expireFriends();
+            account.runReady();
+            assertEquals(List.of("GET"), account.methods());
+            assertEquals(List.of("GET", "DELETE"), account.child.methods());
+            assertNull(history.lastSeen("123"));
+        }
+    }
+
+    @Test
+    void inactiveSavedChildBlocksExpiryAndIsProtectedAfterRetry() throws Exception {
+        try (var account = realAccount()) {
+            account.storageManager().subSessions("[\"child\"]");
+            account.failChildLogin = true;
+            account.loadAccounts(friendConfig());
+            var history = account.storageManager().playerHistory();
+            history.lastSeen("101", OLD_ACTIVITY);
+            history.lastSeen("123", OLD_ACTIVITY);
+            account.expireFriends();
+            assertTrue(account.methods().isEmpty());
+            assertEquals("[\"child\"]", account.storageManager().subSessions());
+            assertEquals(OLD_ACTIVITY, history.lastSeen("101"));
+
+            account.failChildLogin = false;
+            account.clock.advance(Duration.ofSeconds(30));
+            account.logins.advance(Duration.ZERO);
+            account.xbox.add(200, """
+                {"people":[{"xuid":"101","gamertag":"Managed"},{"xuid":"123","gamertag":"Other"}]}
+                """);
+            account.child.xbox.add(200, EMPTY);
+            account.xbox.add(204, "");
+            account.expireFriends();
+            account.runReady();
+            assertEquals(List.of(Constants.FRIENDS.getPath(), "/users/me/people/friends/v2/xuid(123)"), account.paths());
+            assertEquals(OLD_ACTIVITY, history.lastSeen("101"));
+            assertNull(history.lastSeen("123"));
+        }
+    }
+
+    @Test
+    void savedAccountWithoutARegistryEntryAlsoBlocksExpiry() throws Exception {
+        try (var account = realAccount()) {
+            account.loadAccounts(friendConfig());
+            account.storageManager().subSessions("[\"not-started\"]");
+            account.expireFriends();
+            assertTrue(account.methods().isEmpty());
+        }
+    }
+
+    @Test
+    void activityWhilePreparingARetriedDeleteSupersedesExpiry() throws Exception {
+        try (var account = realAccount()) {
+            account.loadAccounts(friendConfig());
+            var history = account.storageManager().playerHistory();
+            history.lastSeen("123", OLD_ACTIVITY);
+            account.xbox.add(200, FRIENDS);
+            account.xbox.add(429, "", "Retry-After", "5");
+            account.expireFriends();
+            account.runReady();
+            assertEquals(List.of("GET", "DELETE"), account.methods());
+
+            Instant fresh = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+            account.onTokenRequest = () -> assertDoesNotThrow(() -> history.lastSeen("123", fresh));
+            account.clock.advance(Duration.ofSeconds(5));
+            assertEquals(List.of("GET", "DELETE"), account.methods(), "No destructive retry after activity");
+            assertEquals(fresh, history.lastSeen("123"));
+        }
+    }
+
+    @Test
+    void activityAfterTheFirstAccountDispatchStopsTheRestAndSurvivesItsSuccess() throws Exception {
+        try (var account = realAccount()) {
+            account.storageManager().subSessions("[\"child\"]");
+            account.loadAccounts(friendConfig());
+            var history = account.storageManager().playerHistory();
+            history.lastSeen("123", OLD_ACTIVITY);
+            account.xbox.add(200, FRIENDS);
+            account.child.xbox.add(200, FRIENDS);
+            account.expireFriends();
+
+            Instant fresh = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+            account.xbox.onNextSend = () -> assertDoesNotThrow(() -> history.lastSeen("123", fresh));
+            account.xbox.add(204, "");
+            account.runReady();
+            assertEquals(List.of("GET", "DELETE"), account.methods());
+            assertEquals(List.of("GET"), account.child.methods());
+            assertEquals(fresh, history.lastSeen("123"));
+        }
+    }
+
+    @Test
+    void explicitReaddSupersedesExpiryAndManualRemovalClearsOnlyTheLastRelationship() throws Exception {
+        try (var account = realAccount()) {
+            account.storageManager().subSessions("[\"child\"]");
+            account.loadAccounts(friendConfig());
+            var history = account.storageManager().playerHistory();
+            history.lastSeen("123", OLD_ACTIVITY);
+            account.xbox.add(200, FRIENDS);
+            account.child.xbox.add(200, FRIENDS);
+            account.expireFriends();
+            account.friends.add("123", "Player");
+            account.xbox.add(200, ADDED);
+            account.runReady();
+            Instant refreshed = history.lastSeen("123");
+            assertTrue(refreshed.isAfter(OLD_ACTIVITY));
+            assertEquals(List.of("GET", "PUT"), account.methods());
+            assertEquals(List.of("GET"), account.child.methods());
+
+            account.friends.remove("123", "Player");
+            account.xbox.add(204, "");
+            account.child.xbox.add(200, FRIENDS);
+            account.runReady();
+            assertEquals(refreshed, history.lastSeen("123"));
+
+            account.child.friends.remove("123", "Player");
+            account.child.xbox.add(204, "");
+            account.xbox.add(200, EMPTY);
+            account.runReady();
+            assertNull(history.lastSeen("123"));
+        }
+    }
+
+    @Test
+    void expiryReportsTerminalOutcomesAndCancellation() {
+        try (var account = new Account(directory)) {
+            var applied = account.friends.expire("123", "Player", () -> true);
+            var failure = account.friends.expire("124", "Failure", () -> true);
+            var superseded = account.friends.expire("125", "New activity", () -> false);
+            account.xbox.add(204, "");
+            account.xbox.add(403, "");
+            account.runReady();
+            assertEquals(FriendManager.MutationOutcome.APPLIED, applied.join());
+            assertEquals(FriendManager.MutationOutcome.FAILED, failure.join());
+            assertEquals(FriendManager.MutationOutcome.SUPERSEDED, superseded.join());
+
+            var cancelled = account.friends.expire("126", "Cancelled", () -> true);
+            account.shutdown();
+            assertEquals(FriendManager.MutationOutcome.CANCELLED, cancelled.join());
+            assertEquals(List.of("DELETE", "DELETE"), account.methods());
+        }
+    }
+
+    @Test
+    void realRootStorageClosesOnceAfterOwnedWorkDrains() throws Exception {
+        AtomicInteger closes = new AtomicInteger();
+        var storage = new FileStorageManager(directory.resolve("cache").toString(), null) {
+            @Override public void close() throws IOException {
+                closes.incrementAndGet();
+                super.close();
+            }
+        };
+        var manager = new SessionManager(storage, null, new TestLogger());
+        var running = new CountDownLatch(1);
+        var cancelled = new CountDownLatch(1);
+        var finishWork = new CountDownLatch(1);
+        var history = storage.playerHistory();
+        history.lastSeen("123", OLD_ACTIVITY);
+        var child = new SubSessionManager("child", manager, storage.subSession("child"), null, manager.logger());
+        child.shutdown();
+        assertEquals(OLD_ACTIVITY, history.lastSeen("123"));
+
+        manager.scheduleAccountJob(() -> {
+            running.countDown();
+            try {
+                finishWork.await();
+            } catch (InterruptedException e) {
+                cancelled.countDown();
+                while (finishWork.getCount() > 0) {
+                    try {
+                        finishWork.await();
+                    } catch (InterruptedException ignored) {
+                        // Wait for the controlled job to finish despite cancellation.
+                    }
+                }
+            }
+        }, Duration.ZERO);
+        try {
+            assertTrue(running.await(5, TimeUnit.SECONDS));
+            var closing = CompletableFuture.runAsync(manager::shutdown);
+            assertTrue(cancelled.await(5, TimeUnit.SECONDS));
+            assertFalse(closing.isDone());
+            assertEquals(0, closes.get());
+            assertEquals(OLD_ACTIVITY, history.lastSeen("123"));
+            finishWork.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+            manager.shutdown();
+            assertEquals(1, closes.get());
+            assertThrows(IOException.class, () -> history.lastSeen("123"));
+        } finally {
+            finishWork.countDown();
+            manager.shutdown();
+        }
+    }
+
+    private CoreConfig.FriendSyncConfig friendConfig() throws IOException {
+        var config = directory.resolve("expiry.yml");
+        Files.writeString(config, """
+            friend-sync:
+              auto-friend: false
+            """);
+        return ConfigLoader.loadConfig(config.toFile(), "Standalone").friendSync();
+    }
+
+    private Account realAccount() {
+        return new Account(new FileStorageManager(directory.resolve("real-cache").toString(), null), new History(),
+            new TestClock(), new TestClock(), new Notifications());
     }
 
     private static final class History implements StorageManager.PlayerHistoryStorage {
@@ -411,9 +657,16 @@ class FriendManagerTest {
         final History history;
         final Notifications notifications;
         final TestClock clock;
+        final TestClock logins;
+        AccountChild child;
+        boolean failChildLogin;
+        Runnable onTokenRequest = () -> {};
         final XboxScript xbox = new XboxScript();
         final FriendManager friends = new FriendManager(null, logger, this) {
             @Override HttpResponse<String> sendRequest(HttpRequest request) { return xbox.send(request); }
+            @Override CompletableFuture<HttpResponse<String>> sendRequestAsync(HttpRequest request) {
+                return CompletableFuture.completedFuture(xbox.send(request));
+            }
         };
 
         Account(Path directory) {
@@ -421,10 +674,25 @@ class FriendManagerTest {
         }
 
         private Account(Path directory, History history, TestClock clock, Notifications notifications) {
-            super(new AuthCacheFixture(directory.resolve("cache"), history), notifications, new TestLogger(), clock, new TestClock());
+            this(new AuthCacheFixture(directory.resolve("cache"), history), history, clock, new TestClock(), notifications);
+        }
+
+        private Account(StorageManager storage, History history, TestClock clock, TestClock logins, Notifications notifications) {
+            super(storage, notifications, new TestLogger(), clock, logins);
             this.history = history;
             this.clock = clock;
+            this.logins = logins;
             this.notifications = notifications;
+        }
+
+        void loadAccounts(CoreConfig.FriendSyncConfig config) {
+            loadSubSessions(config);
+            logins.advance(Duration.ZERO);
+        }
+
+        @Override SubSessionManager createSubSession(String id, StorageManager storage) {
+            child = new AccountChild(id, this, storage);
+            return child;
         }
 
         void runReady() { clock.advance(Duration.ZERO); }
@@ -432,10 +700,42 @@ class FriendManagerTest {
         List<String> paths() { return xbox.requests.stream().map(SentRequest::path).toList(); }
 
         @Override public FriendManager friendManager() { return friends; }
-        @Override public String getTokenHeader() { return "test-token"; }
+        @Override public String getTokenHeader() {
+            onTokenRequest.run();
+            return "test-token";
+        }
         @Override public String getXuid() { return "100"; }
         @Override public String getSessionId() { return "test-session"; }
         @Override long nanoTime() { return clock.now; }
         @Override public void close() { shutdown(); }
+    }
+
+    private static final class AccountChild extends SubSessionManager {
+        final Account parent;
+        final XboxScript xbox = new XboxScript();
+        final FriendManager friends = new FriendManager(null, logger, this) {
+            @Override HttpResponse<String> sendRequest(HttpRequest request) { return xbox.send(request); }
+            @Override CompletableFuture<HttpResponse<String>> sendRequestAsync(HttpRequest request) {
+                return CompletableFuture.completedFuture(xbox.send(request));
+            }
+        };
+
+        AccountChild(String id, Account parent, StorageManager storage) {
+            super(id, parent, storage, null, parent.logger());
+            this.parent = parent;
+        }
+
+        @Override public void init() throws SessionCreationException {
+            if (parent.failChildLogin) {
+                throw new SessionCreationException("Controlled login failure");
+            }
+            initialized = true;
+        }
+
+        List<String> methods() { return xbox.requests.stream().map(SentRequest::method).toList(); }
+        @Override public FriendManager friendManager() { return friends; }
+        @Override public String getTokenHeader() { return "test-token"; }
+        @Override public String getXuid() { return "101"; }
+        @Override long nanoTime() { return parent.clock.now; }
     }
 }

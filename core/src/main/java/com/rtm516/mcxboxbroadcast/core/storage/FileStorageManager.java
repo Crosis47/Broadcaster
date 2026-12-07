@@ -21,6 +21,7 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.List;
@@ -39,6 +40,7 @@ public class FileStorageManager implements StorageManager {
     private final FileStorageManager root;
     private final String screenshotPath;
     private final PlayerHistoryStorage playerHistoryStorage;
+    private boolean closed;
 
     public FileStorageManager(String cacheFolder, String screenshotPath) {
         this(Paths.get(cacheFolder), screenshotPath, null);
@@ -277,53 +279,100 @@ public class FileStorageManager implements StorageManager {
         return playerHistoryStorage;
     }
 
+    @Override
+    public synchronized void close() throws IOException {
+        if (this == root && !closed) {
+            closed = true;
+            if (playerHistoryStorage instanceof SqlitePlayerHistoryStorage sqlite) {
+                sqlite.close();
+            }
+        }
+    }
+
     public class SqlitePlayerHistoryStorage implements PlayerHistoryStorage {
-        private Connection connection;
+        private final Connection connection;
 
         public SqlitePlayerHistoryStorage(Path dbFile) {
             try {
                 Class.forName("org.sqlite.JDBC");
 
-                connection = DriverManager.getConnection("jdbc:sqlite:" + dbFile);
-
-                try (Statement createPlayersTable = connection.createStatement()) {
-                    createPlayersTable.executeUpdate("CREATE TABLE IF NOT EXISTS players (xuid VARCHAR(32), lastSeen INTEGER, PRIMARY KEY(xuid));");
-                }
-            } catch (Exception e) {
+                connection = openDatabase(dbFile);
+            } catch (ClassNotFoundException | SQLException e) {
                 throw new RuntimeException("Failed to setup player history database", e);
             }
         }
 
+        private Connection openDatabase(Path file) throws SQLException {
+            Connection opened = DriverManager.getConnection("jdbc:sqlite:" + file);
+            try (Statement statement = opened.createStatement()) {
+                statement.executeUpdate("CREATE TABLE IF NOT EXISTS players (xuid VARCHAR(32), lastSeen INTEGER, PRIMARY KEY(xuid));");
+            } catch (SQLException failure) {
+                try {
+                    opened.close();
+                } catch (SQLException closeFailure) {
+                    failure.addSuppressed(closeFailure);
+                }
+                throw failure;
+            }
+            return opened;
+        }
+
         @Override
-        public void lastSeen(String xuid, Instant lastSeen) throws IOException {
-            try (Statement statement = connection.createStatement()) {
-                statement.executeUpdate("INSERT OR REPLACE INTO players (xuid, lastSeen) VALUES ('" + xuid + "', " + lastSeen.getEpochSecond() + ");");
-            } catch (Exception e) {
+        public synchronized void lastSeen(String xuid, Instant lastSeen) throws IOException {
+            try (var statement = connection.prepareStatement("""
+                INSERT INTO players (xuid, lastSeen) VALUES (?, ?)
+                ON CONFLICT(xuid) DO UPDATE SET lastSeen = excluded.lastSeen
+                WHERE players.lastSeen IS NULL OR players.lastSeen < excluded.lastSeen
+                """)) {
+                statement.setString(1, xuid);
+                statement.setLong(2, lastSeen.getEpochSecond());
+                statement.executeUpdate();
+            } catch (SQLException e) {
                 throw new IOException("Failed to update player history for xuid: " + xuid, e);
             }
         }
 
         @Override
-        public Instant lastSeen(String xuid) throws IOException {
-            try (Statement statement = connection.createStatement()) {
-                var resultSet = statement.executeQuery("SELECT lastSeen FROM players WHERE xuid = '" + xuid + "';");
-                if (resultSet.next()) {
-                    long lastSeenEpoch = resultSet.getLong("lastSeen");
-                    return Instant.ofEpochSecond(lastSeenEpoch);
-                } else {
-                    return null;
+        public synchronized Instant lastSeen(String xuid) throws IOException {
+            try (var statement = connection.prepareStatement("SELECT lastSeen FROM players WHERE xuid = ?")) {
+                statement.setString(1, xuid);
+                try (var resultSet = statement.executeQuery()) {
+                    return resultSet.next() ? Instant.ofEpochSecond(resultSet.getLong("lastSeen")) : null;
                 }
-            } catch (Exception e) {
+            } catch (SQLException e) {
                 throw new IOException("Failed to retrieve player history for xuid: " + xuid, e);
             }
         }
 
         @Override
-        public void clear(String xuid) throws IOException {
-            try (Statement statement = connection.createStatement()) {
-                statement.executeUpdate("DELETE FROM players WHERE xuid = '" + xuid + "';");
-            } catch (Exception e) {
+        public synchronized void clear(String xuid) throws IOException {
+            try (var statement = connection.prepareStatement("DELETE FROM players WHERE xuid = ?")) {
+                statement.setString(1, xuid);
+                statement.executeUpdate();
+            } catch (SQLException e) {
                 throw new IOException("Failed to remove player history for xuid: " + xuid, e);
+            }
+        }
+
+        @Override
+        public synchronized void clearIfLastSeen(String xuid, Instant expected) throws IOException {
+            if (expected == null) {
+                return;
+            }
+            try (var statement = connection.prepareStatement("DELETE FROM players WHERE xuid = ? AND lastSeen = ?")) {
+                statement.setString(1, xuid);
+                statement.setLong(2, expected.getEpochSecond());
+                statement.executeUpdate();
+            } catch (SQLException e) {
+                throw new IOException("Failed to remove unchanged player history for xuid: " + xuid, e);
+            }
+        }
+
+        private synchronized void close() throws IOException {
+            try {
+                connection.close();
+            } catch (SQLException e) {
+                throw new IOException("Failed to close player history", e);
             }
         }
     }

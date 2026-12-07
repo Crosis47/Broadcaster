@@ -31,6 +31,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1174,7 +1175,11 @@ public abstract class SessionManagerCore {
             }
             accountJobs.clear();
         }
+        friendManager().cancelRequester(this);
         authManager.close();
+    }
+
+    void onManualFriendRemoved(String xuid, Instant previousActivity) {
     }
 
     private void shutdownNetherNet() {

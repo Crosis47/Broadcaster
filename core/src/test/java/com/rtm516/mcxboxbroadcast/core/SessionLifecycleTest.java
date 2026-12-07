@@ -9,6 +9,7 @@ import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.models.session.JoinSessionRequest;
 import com.rtm516.mcxboxbroadcast.core.nethernet.HttpRelaySignaling;
+import com.rtm516.mcxboxbroadcast.core.storage.FileStorageManager;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import com.rtm516.mcxboxbroadcast.core.storage.AuthCacheFixture;
 import com.sun.net.httpserver.HttpServer;
@@ -52,6 +53,7 @@ import java.nio.channels.ClosedChannelException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -239,6 +241,39 @@ class SessionLifecycleTest {
     }
 
     @Test
+    void restartClosesThePreviousGenerationDatabaseBeforeOpeningItsReplacement(@TempDir Path directory) throws Exception {
+        var config = ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone");
+        var cache = directory.resolve("cache").toString();
+        var original = new FileStorageManager(cache, null);
+        var oldHistory = original.playerHistory();
+        oldHistory.lastSeen("123", Instant.EPOCH);
+        var old = new TestBootstrapManager(original);
+        var created = new ArrayList<TestBootstrapManager>();
+        var lifecycle = new BroadcastLifecycle(config, () -> {
+            TestBootstrapManager manager;
+            if (created.isEmpty()) {
+                manager = old;
+            } else {
+                assertThrows(IOException.class, () -> oldHistory.lastSeen("123"));
+                manager = new TestBootstrapManager(new FileStorageManager(cache, null));
+            }
+            created.add(manager);
+            return manager;
+        }, new SessionInfo("Host", "World", 1, 10, "localhost", 19132), generation -> {}, generation -> {}, false);
+        StorageManager.PlayerHistoryStorage replacement;
+        try {
+            lifecycle.restart();
+            old.clock.advance(Duration.ZERO);
+            lifecycle.restart();
+            replacement = created.getLast().storageManager().playerHistory();
+            assertEquals(Instant.EPOCH, replacement.lastSeen("123"));
+        } finally {
+            lifecycle.stop();
+        }
+        assertThrows(IOException.class, () -> replacement.lastSeen("123"));
+    }
+
+    @Test
     void emptyHostNameUsesGamertagOnlyAfterAuthentication() throws Exception {
         SessionInfo info = new SessionInfo("", "", 1, 10, "localhost", 19132);
         SessionManager manager = new SessionManager(null, null, new TestLogger()) {
@@ -281,7 +316,11 @@ class SessionLifecycleTest {
         boolean writable;
 
         TestBootstrapManager() {
-            super(null, null, new TestLogger());
+            this(null);
+        }
+
+        TestBootstrapManager(StorageManager storage) {
+            super(storage, null, new TestLogger());
         }
 
         @Override

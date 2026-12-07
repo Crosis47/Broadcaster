@@ -30,6 +30,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,6 +38,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
@@ -45,6 +48,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 
@@ -54,6 +58,7 @@ import java.util.function.Predicate;
 public class SessionManager extends SessionManagerCore {
     private static final int MAX_CONCURRENT_LOGINS = 2;
     private static final long INITIAL_LOGIN_RETRY_SECONDS = 30;
+    private static final ThreadLocal<Boolean> ACCOUNT_WORKER = new ThreadLocal<>();
     private static final SecureRandom NONCE_RANDOM = new SecureRandom();
     private static final Gson SAVED_SESSIONS_GSON = new GsonBuilder()
             .disableHtmlEscaping()
@@ -62,10 +67,13 @@ public class SessionManager extends SessionManagerCore {
 
     private final ScheduledExecutorService scheduledThreadPool;
     private final ExecutorService loginExecutor;
+    private final CompletableFuture<Void> shutdownComplete = new CompletableFuture<>();
     // All reservations and saved ID transactions use this lock. Child connection teardown runs outside it.
     private final Object accountsLock = new Object();
     private final Map<String, SubSessionAccount> subSessions = new HashMap<>();
     private boolean accountsStopping;
+    private volatile long accountsRevision;
+    private final Set<String> pendingExpiry = ConcurrentHashMap.newKeySet();
 
     private CoreConfig.FriendSyncConfig friendSyncConfig;
     private Runnable restartCallback;
@@ -91,7 +99,7 @@ public class SessionManager extends SessionManagerCore {
      */
     public SessionManager(StorageManager storageManager, NotificationManager notificationManager, Logger logger) {
         this(storageManager, notificationManager, logger, newScheduler(),
-            Executors.newFixedThreadPool(MAX_CONCURRENT_LOGINS, new NamedThreadFactory("MCXboxBroadcast Login")));
+            Executors.newFixedThreadPool(MAX_CONCURRENT_LOGINS, accountThreadFactory("MCXboxBroadcast Login")));
     }
 
     SessionManager(StorageManager storageManager, NotificationManager notificationManager, Logger logger,
@@ -103,9 +111,21 @@ public class SessionManager extends SessionManagerCore {
     }
 
     private static ScheduledExecutorService newScheduler() {
-        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(5, new NamedThreadFactory("MCXboxBroadcast Thread"));
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(5, accountThreadFactory("MCXboxBroadcast Thread"));
         scheduler.setRemoveOnCancelPolicy(true);
         return scheduler;
+    }
+
+    private static ThreadFactory accountThreadFactory(String name) {
+        ThreadFactory factory = new NamedThreadFactory(name);
+        return task -> factory.newThread(() -> {
+            ACCOUNT_WORKER.set(true);
+            try {
+                task.run();
+            } finally {
+                ACCOUNT_WORKER.remove();
+            }
+        });
     }
 
     @Override
@@ -205,6 +225,7 @@ public class SessionManager extends SessionManagerCore {
         }
         LoginAttempt attempt = new LoginAttempt();
         account.attempt = attempt;
+        accountsRevision++;
         submitSubSessionLogin(account, attempt, INITIAL_LOGIN_RETRY_SECONDS);
     }
 
@@ -216,8 +237,12 @@ public class SessionManager extends SessionManagerCore {
         try {
             loginExecutor.execute(attempt.login);
         } catch (RejectedExecutionException e) {
-            retireSubSessionAttempt(account);
-            subSessions.remove(account.id, account);
+            if (account.saved) {
+                scheduleSubSessionRetry(account, retryDelaySeconds);
+            } else {
+                retireSubSessionAttempt(account);
+                subSessions.remove(account.id, account);
+            }
             coreLogger.error("Could not start login for sub-session " + account.id, e);
         }
     }
@@ -247,6 +272,7 @@ public class SessionManager extends SessionManagerCore {
                     account.saved = true;
                 }
                 attempt.published = true;
+                accountsRevision++;
             }
         } catch (Exception e) {
             failSubSessionLogin(account, attempt, retryDelaySeconds, e);
@@ -321,12 +347,14 @@ public class SessionManager extends SessionManagerCore {
                         }
                     } catch (IOException e) {
                         coreLogger.error("Failed to load sub-session list for retry", e);
+                        scheduleSubSessionRetry(account, Math.min(retryDelaySeconds * 2, 120));
+                        return;
                     }
                     subSessions.remove(account.id, account);
+                    accountsRevision++;
                 }
             }, retryDelaySeconds, TimeUnit.SECONDS);
         } catch (RejectedExecutionException e) {
-            subSessions.remove(account.id, account);
             logger.debug("Could not schedule a retry for sub-session " + account.id);
         }
     }
@@ -335,6 +363,7 @@ public class SessionManager extends SessionManagerCore {
     private SubSessionManager retireSubSessionAttempt(SubSessionAccount account) {
         LoginAttempt attempt = account.attempt;
         account.attempt = null;
+        accountsRevision++;
         if (attempt.retry != null) {
             attempt.retry.cancel(false);
         }
@@ -346,6 +375,7 @@ public class SessionManager extends SessionManagerCore {
         }
         if (attempt.child != null) {
             attempt.child.cancelAccountWork();
+            friendManager().cancelRequester(attempt.child);
         }
         return attempt.child;
     }
@@ -451,71 +481,133 @@ public class SessionManager extends SessionManagerCore {
         return false;
     }
 
-    /**
-     * Remove friends that haven't joined in a while from all accounts
-     * Joins are only seen by the primary session, so it handles expiry for the sub-sessions too
-     */
-    void expireFriends() {
-        // Wait until every sub-session has logged in, otherwise we can't tell which friends are our own accounts
-        List<SessionManagerCore> accounts = new ArrayList<>();
-        accounts.add(this);
+    private record FriendAccounts(long revision, List<SessionManagerCore> members) {}
+
+    private FriendAccounts friendAccounts() throws IOException {
         synchronized (accountsLock) {
+            if (accountsStopping || isStopped()) {
+                return null;
+            }
             var active = activeSubSessions();
-            if (active.size() != subSessions.size()) {
+            // Until every desired account is active, neither its XUID nor its roster is authoritative.
+            if (active.size() != subSessions.size() || !active.keySet().containsAll(savedSubSessions())) {
+                return null;
+            }
+            List<SessionManagerCore> accounts = new ArrayList<>();
+            accounts.add(this);
+            accounts.addAll(active.values());
+            return new FriendAccounts(accountsRevision, List.copyOf(accounts));
+        }
+    }
+
+    private boolean stillCurrent(FriendAccounts accounts) {
+        return accounts.revision() == accountsRevision
+            && accounts.members().stream().noneMatch(SessionManagerCore::isStopped);
+    }
+
+    /** The primary coordinates expiry using activity shared by all accounts. */
+    void expireFriends() {
+        var config = friendSyncConfig;
+        if (config == null || !config.expiry().enabled()) {
+            return;
+        }
+        Instant now = Instant.now();
+        Instant cutoff = now.minusSeconds(TimeUnit.DAYS.toSeconds(config.expiry().days()));
+        var history = storageManager().playerHistory();
+        try {
+            FriendAccounts accounts = friendAccounts();
+            if (accounts == null) {
                 return;
             }
-            accounts.addAll(active.values());
-        }
-
-        StorageManager.PlayerHistoryStorage playerHistory = storageManager().playerHistory();
-        Instant expiry = Instant.now().minusSeconds(TimeUnit.DAYS.toSeconds(friendSyncConfig.expiry().days()));
-
-        // Find the expired players before removing any, as removing a friend clears their history
-        // If any account fails we skip removing anyone, so they are removed from all accounts together on the next check
-        Map<SessionManagerCore, List<PeopleResponse.Person>> friends = new HashMap<>();
-        Set<String> expired = new HashSet<>();
-        try {
-            // Our own accounts never join, so don't expire them
             Set<String> ownXuids = new HashSet<>();
-            for (SessionManagerCore account : accounts) {
+            for (SessionManagerCore account : accounts.members()) {
                 ownXuids.add(account.getXuid());
             }
-            for (SessionManagerCore account : accounts) {
-                List<PeopleResponse.Person> accountFriends = account.friendManager().get();
-                friends.put(account, accountFriends);
 
-                for (PeopleResponse.Person friend : accountFriends) {
-                    // Ignore accounts managed by us and already flagged as expired accounts
-                    if (ownXuids.contains(friend.xuid) || expired.contains(friend.xuid)) {
-                        continue;
+            Map<String, Map<SessionManagerCore, String>> friends = new LinkedHashMap<>();
+            for (SessionManagerCore account : accounts.members()) {
+                for (PeopleResponse.Person friend : account.friendManager().get()) {
+                    if (!ownXuids.contains(friend.xuid)) {
+                        friends.computeIfAbsent(friend.xuid, xuid -> new LinkedHashMap<>()).put(account, friend.gamertag);
                     }
-
-                    // Start tracking new friends and check if existing friends have expired
-                    Instant lastSeen = playerHistory.lastSeen(friend.xuid);
-                    if (lastSeen == null) {
-                        playerHistory.lastSeen(friend.xuid, Instant.now());
-                    } else if (lastSeen.isBefore(expiry)) {
-                        expired.add(friend.xuid);
-                    }
+                }
+            }
+            for (var entry : friends.entrySet()) {
+                if (!stillCurrent(accounts)) {
+                    return;
+                }
+                String xuid = entry.getKey();
+                if (pendingExpiry.contains(xuid)) {
+                    continue;
+                }
+                Instant activity = history.observe(xuid, now);
+                if (activity != null && activity.isBefore(cutoff) && pendingExpiry.add(xuid)) {
+                    expireFriend(accounts, xuid, entry.getValue(), activity);
                 }
             }
         } catch (AuthenticationException e) {
             logger.warn(e.getMessage());
-            return;
         } catch (XboxFriendsException | IOException e) {
             logger.error("Failed to check friends for expiry", e);
-            return;
         }
+    }
 
-        // Remove them from every account they are friends with
-        friends.forEach((account, accountFriends) -> {
-            for (PeopleResponse.Person friend : accountFriends) {
-                if (expired.contains(friend.xuid)) {
-                    account.logger.info("Removing player " + friend.gamertag + " (" + friend.xuid + ") from friends due to inactivity");
-                    account.friendManager().remove(friend.xuid, friend.gamertag);
+    private void expireFriend(FriendAccounts accounts, String xuid, Map<SessionManagerCore, String> targets, Instant activity) {
+        var history = storageManager().playerHistory();
+        var outcomes = targets.entrySet().stream()
+            .map(target -> target.getKey().friendManager().expire(xuid, target.getValue(),
+                () -> stillCurrent(accounts) && activity.equals(history.lastSeen(xuid))))
+            .toList();
+        CompletableFuture.allOf(outcomes.toArray(CompletableFuture<?>[]::new)).thenRun(() -> {
+            if (outcomes.stream().allMatch(outcome -> outcome.join() == FriendManager.MutationOutcome.APPLIED)) {
+                if (scheduleAccountJob(() -> {
+                    try {
+                        clearFriendHistory(accounts, xuid, activity);
+                    } finally {
+                        pendingExpiry.remove(xuid);
+                    }
+                }, Duration.ZERO) != null) {
+                    return;
                 }
             }
+            pendingExpiry.remove(xuid);
         });
+    }
+
+    @Override
+    void onManualFriendRemoved(String xuid, Instant previousActivity) {
+        checkManualRemoval(this, xuid, previousActivity);
+    }
+
+    void checkManualRemoval(SessionManagerCore source, String xuid, Instant previousActivity) {
+        scheduleAccountJob(() -> {
+            try {
+                FriendAccounts accounts = friendAccounts();
+                if (accounts == null || !accounts.members().contains(source)) {
+                    return;
+                }
+                for (SessionManagerCore account : accounts.members()) {
+                    if (account != source && account.friendManager().get().stream().anyMatch(friend -> xuid.equals(friend.xuid))) {
+                        return;
+                    }
+                }
+                clearFriendHistory(accounts, xuid, previousActivity);
+            } catch (AuthenticationException | XboxFriendsException | IOException e) {
+                logger.warn("Could not verify all friendships after removing " + xuid);
+            }
+        }, Duration.ZERO);
+    }
+
+    private void clearFriendHistory(FriendAccounts accounts, String xuid, Instant activity) {
+        synchronized (accountsLock) {
+            if (!accountsStopping && stillCurrent(accounts)) {
+                try {
+                    storageManager().playerHistory().clearIfLastSeen(xuid, activity);
+                } catch (IOException e) {
+                    logger.error("Failed to clear player history for " + xuid, e);
+                }
+            }
+        }
     }
 
     /**
@@ -716,24 +808,33 @@ public class SessionManager extends SessionManagerCore {
     @Override
     public void shutdown() {
         List<SubSessionManager> children = new ArrayList<>();
+        boolean initiate;
         synchronized (accountsLock) {
-            if (accountsStopping) {
-                return;
-            }
-            accountsStopping = true;
-            for (SubSessionAccount account : subSessions.values()) {
-                SubSessionManager child = retireSubSessionAttempt(account);
-                if (child != null) {
-                    children.add(child);
+            initiate = !accountsStopping;
+            if (initiate) {
+                accountsStopping = true;
+                accountsRevision++;
+                for (SubSessionAccount account : subSessions.values()) {
+                    SubSessionManager child = retireSubSessionAttempt(account);
+                    if (child != null) {
+                        children.add(child);
+                    }
+                    if (!account.saved) {
+                        logger.warn("Sub-session " + account.id + " didn't finish logging in, removing it");
+                        cleanupAbandonedSubSession(account);
+                    }
                 }
-                if (!account.saved) {
-                    logger.warn("Sub-session " + account.id + " didn't finish logging in, removing it");
-                    cleanupAbandonedSubSession(account);
-                }
+                subSessions.clear();
+                loginExecutor.shutdownNow();
             }
-            subSessions.clear();
-            loginExecutor.shutdownNow();
         }
+        if (!initiate) {
+            if (ACCOUNT_WORKER.get() == null) {
+                shutdownComplete.join();
+            }
+            return;
+        }
+
         try {
             super.shutdown();
         } finally {
@@ -741,6 +842,37 @@ public class SessionManager extends SessionManagerCore {
                 children.forEach(this::closeSubSession);
             } finally {
                 scheduledThreadPool.shutdownNow();
+                if (ACCOUNT_WORKER.get() != null) {
+                    // An account worker must return before its own executor can terminate.
+                    new Thread(this::finishShutdown, "MCXboxBroadcast Shutdown").start();
+                } else {
+                    finishShutdown();
+                }
+            }
+        }
+    }
+
+    private void finishShutdown() {
+        boolean interrupted = false;
+        try {
+            for (ExecutorService executor : List.of(loginExecutor, scheduledThreadPool)) {
+                while (!executor.isTerminated()) {
+                    try {
+                        executor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            }
+            if (storageManager() != null) {
+                storageManager().close();
+            }
+        } catch (IOException e) {
+            logger.error("Failed to close session storage", e);
+        } finally {
+            shutdownComplete.complete(null);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
             }
         }
     }

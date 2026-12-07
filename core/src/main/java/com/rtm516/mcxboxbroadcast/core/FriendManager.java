@@ -29,6 +29,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
 
 public class FriendManager {
@@ -36,6 +39,13 @@ public class FriendManager {
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
 
     private enum Operation { ADD, REMOVE }
+
+    enum MutationOutcome { APPLIED, FAILED, SUPERSEDED, CANCELLED }
+
+    @FunctionalInterface
+    interface ExpiryCheck {
+        boolean stillExpired() throws IOException;
+    }
 
     private record Target(String xuid, String gamertag) {
         @Override
@@ -49,16 +59,23 @@ public class FriendManager {
         final Operation operation;
         final SessionManagerCore requester;
         final long sequence;
+        final CompletableFuture<MutationOutcome> outcome = new CompletableFuture<>();
+        final ExpiryCheck expiryCheck;
         boolean checking;
         boolean restricted;
         int failures;
         Long retryAt;
 
         Intent(Target target, Operation operation, SessionManagerCore requester, long sequence) {
+            this(target, operation, requester, sequence, null);
+        }
+
+        Intent(Target target, Operation operation, SessionManagerCore requester, long sequence, ExpiryCheck expiryCheck) {
             this.target = target;
             this.operation = operation;
             this.requester = requester;
             this.sequence = sequence;
+            this.expiryCheck = expiryCheck;
         }
     }
 
@@ -147,6 +164,20 @@ public class FriendManager {
         enqueue(new Target(xuid, gamertag == null ? "Unknown" : gamertag), Operation.REMOVE);
     }
 
+    synchronized CompletableFuture<MutationOutcome> expire(String xuid, String gamertag, ExpiryCheck check) {
+        if (isCancelled()) {
+            return CompletableFuture.completedFuture(MutationOutcome.CANCELLED);
+        }
+        if (intents.containsKey(xuid)) {
+            return CompletableFuture.completedFuture(MutationOutcome.SUPERSEDED);
+        }
+        Target target = new Target(xuid, gamertag == null ? "Unknown" : gamertag);
+        Intent intent = new Intent(target, Operation.REMOVE, sessionManager, ++intentSequence, check);
+        intents.put(xuid, intent);
+        callInternalProcess();
+        return intent.outcome;
+    }
+
     private void enqueue(Target target, Operation operation) {
         if (isCancelled()) {
             return;
@@ -155,9 +186,30 @@ public class FriendManager {
             throw new IllegalArgumentException("Invalid Xbox user ID");
         }
         Intent current = intents.get(target.xuid());
-        if (current == null || current.operation != operation || current.checking || current.restricted
+        if (current == null || current.operation != operation || current.checking || current.restricted || current.expiryCheck != null
                 || current.requester != sessionManager) {
-            intents.put(target.xuid(), new Intent(target, operation, sessionManager, ++intentSequence));
+            replaceIntent(new Intent(target, operation, sessionManager, ++intentSequence));
+        }
+        callInternalProcess();
+    }
+
+    private void replaceIntent(Intent intent) {
+        Intent previous = intents.put(intent.target.xuid(), intent);
+        if (previous != null) {
+            previous.outcome.complete(MutationOutcome.SUPERSEDED);
+        }
+    }
+
+    private void finish(Intent intent, MutationOutcome outcome) {
+        intents.remove(intent.target.xuid(), intent);
+        intent.outcome.complete(outcome);
+    }
+
+    synchronized void cancelRequester(SessionManagerCore requester) {
+        for (Intent intent : List.copyOf(intents.values())) {
+            if (requester == sessionManager || intent.requester == requester) {
+                finish(intent, MutationOutcome.CANCELLED);
+            }
         }
         callInternalProcess();
     }
@@ -185,7 +237,7 @@ public class FriendManager {
                 return false;
             }
             intent = new Intent(new Target(xuid, gamertag), Operation.ADD, requester, ++intentSequence);
-            intents.put(xuid, intent);
+            replaceIntent(intent);
             if (previous != null && previous.operation == Operation.REMOVE) {
                 // An in-flight remove can change the relationship after a status read.
                 callInternalProcess();
@@ -202,7 +254,11 @@ public class FriendManager {
             validateTarget(status, xuid);
             boolean isFriend = requiredBoolean(status, "isFriend");
             synchronized (this) {
-                if (isFriend || !isCurrent(intent)) {
+                if (!isCurrent(intent)) {
+                    return false;
+                }
+                if (isFriend) {
+                    finish(intent, MutationOutcome.APPLIED);
                     return false;
                 }
                 intent.checking = false;
@@ -214,7 +270,7 @@ public class FriendManager {
         } finally {
             synchronized (this) {
                 if (intent.checking) {
-                    intents.remove(xuid, intent);
+                    finish(intent, MutationOutcome.CANCELLED);
                 }
             }
         }
@@ -268,6 +324,11 @@ public class FriendManager {
         long ticket = ++drainTicket;
         drainDeadline = now + delay;
         drainTask = sessionManager.scheduleAccountJob(() -> internalProcess(ticket), Duration.ofNanos(delay));
+        if (drainTask == null) {
+            for (Intent intent : List.copyOf(intents.values())) {
+                finish(intent, MutationOutcome.CANCELLED);
+            }
+        }
     }
 
     private void internalProcess(long ticket) {
@@ -284,9 +345,8 @@ public class FriendManager {
                 long batchSequence;
                 synchronized (this) {
                     long now = sessionManager.nanoTime();
-                    intents.values().removeIf(intent -> intent.requester.isStopped());
                     for (Intent intent : intents.values()) {
-                        if (!intent.checking && readyIn(intent, now) == 0) {
+                        if (!intent.requester.isStopped() && !intent.checking && readyIn(intent, now) == 0) {
                             next = intent;
                             break;
                         }
@@ -329,24 +389,40 @@ public class FriendManager {
     }
 
     private void processIntent(Intent intent, long batchSequence) throws InterruptedException {
-        if (intent.restricted) {
-            handleRestriction(intent);
-            return;
-        }
         Target target = intent.target;
         boolean add = intent.operation == Operation.ADD;
         boolean dispatched = false;
         try {
+            if (intent.restricted) {
+                handleRestriction(intent);
+                return;
+            }
             HttpRequest.Builder request = peopleRequest(URI.create(Constants.FRIEND.formatted(target.xuid())), null);
             HttpRequest mutation = (add ? request.PUT(HttpRequest.BodyPublishers.noBody()) : request.DELETE()).build();
+            Instant manualActivity = !add && intent.expiryCheck == null ? manualRemovalActivity(target) : null;
+            CompletableFuture<HttpResponse<String>> expiryResponse = null;
             synchronized (this) {
                 if (!isCurrent(intent)) {
                     return;
                 }
-                mutationVersion++;
-                dispatched = true;
+                if (intent.expiryCheck != null) {
+                    // Admit the request while activity writes are excluded, then release the lock before waiting on Xbox.
+                    synchronized (sessionManager.storageManager().playerHistory()) {
+                        if (!intent.expiryCheck.stillExpired()) {
+                            finish(intent, MutationOutcome.SUPERSEDED);
+                            return;
+                        }
+                        checkRunning();
+                        mutationVersion++;
+                        dispatched = true;
+                        expiryResponse = sendRequestAsync(mutation);
+                    }
+                } else {
+                    mutationVersion++;
+                    dispatched = true;
+                }
             }
-            HttpResponse<String> response = send(mutation);
+            HttpResponse<String> response = expiryResponse == null ? send(mutation) : awaitExpiryResponse(expiryResponse);
             int status = response.statusCode();
             if (add && status == 200) {
                 JsonObject result = responseObject(response.body());
@@ -358,7 +434,6 @@ public class FriendManager {
                 if (finishSuccess(intent, friend)) {
                     if (friend) {
                         logger.info("Added " + target + " as a friend");
-                        updateHistory(intent);
                         if (!intent.requester.isStopped()) {
                             sendInvite(target.xuid());
                         }
@@ -368,8 +443,11 @@ public class FriendManager {
                 }
             } else if (!add && (status == 200 || status == 204)) {
                 if (finishSuccess(intent, false)) {
-                    logger.info("Removed " + target + " as a friend");
-                    updateHistory(intent);
+                    logger.info("Removed " + target + " as a friend"
+                        + (intent.expiryCheck == null ? "" : " due to inactivity"));
+                    if (intent.expiryCheck == null && manualActivity != null) {
+                        sessionManager.onManualFriendRemoved(target.xuid(), manualActivity);
+                    }
                 }
             } else {
                 processFailure(intent, batchSequence, response);
@@ -382,6 +460,11 @@ public class FriendManager {
             } else {
                 retryIntent(intent, false, Duration.ofSeconds(15), "authentication unavailable");
             }
+        } catch (InterruptedException e) {
+            synchronized (this) {
+                finish(intent, MutationOutcome.CANCELLED);
+            }
+            throw e;
         } finally {
             if (dispatched) {
                 synchronized (this) {
@@ -396,11 +479,14 @@ public class FriendManager {
             return false;
         }
         Target target = intent.target;
-        intents.remove(target.xuid());
         if (intent.operation == Operation.REMOVE || friend) {
             mutationVersion++;
             updateCache(target, friend);
         }
+        if (intent.operation == Operation.ADD && friend) {
+            recordFriendAdded(target);
+        }
+        finish(intent, MutationOutcome.APPLIED);
         return true;
     }
 
@@ -421,19 +507,20 @@ public class FriendManager {
         lastFriendCache = List.copyOf(snapshot);
     }
 
-    private void updateHistory(Intent intent) {
-        if (isCancelled() || intent.requester.isStopped()) {
-            return;
-        }
+    private void recordFriendAdded(Target target) {
         try {
-            var history = sessionManager.storageManager().playerHistory();
-            if (intent.operation == Operation.ADD) {
-                history.lastSeen(intent.target.xuid(), Instant.now());
-            } else {
-                history.clear(intent.target.xuid());
-            }
+            sessionManager.storageManager().playerHistory().lastSeen(target.xuid(), Instant.now());
         } catch (IOException e) {
-            logger.error("Failed to update player history for " + intent.target, e);
+            logger.error("Failed to update player history for " + target, e);
+        }
+    }
+
+    private Instant manualRemovalActivity(Target target) {
+        try {
+            return sessionManager.storageManager().playerHistory().lastSeen(target.xuid());
+        } catch (IOException e) {
+            logger.error("Failed to read player history for " + target, e);
+            return null;
         }
     }
 
@@ -446,8 +533,12 @@ public class FriendManager {
             synchronized (this) {
                 if (isCurrent(intent)) {
                     logger.error("Friend list full, unable to add " + intent.target + " as a friend");
-                    intents.values().removeIf(queued -> queued.operation == Operation.ADD && !queued.checking
-                        && !queued.restricted && queued.sequence <= batchSequence);
+                    for (Intent queued : List.copyOf(intents.values())) {
+                        if (queued.operation == Operation.ADD && !queued.checking && !queued.restricted
+                            && queued.sequence <= batchSequence) {
+                            finish(queued, MutationOutcome.FAILED);
+                        }
+                    }
                 }
             }
         } else if (intent.operation == Operation.ADD && (code == 1011 || code == 1049)) {
@@ -501,7 +592,7 @@ public class FriendManager {
         if (!isCurrent(intent)) {
             return false;
         }
-        intents.remove(intent.target.xuid());
+        finish(intent, MutationOutcome.FAILED);
         suppressRequest(intent);
         logger.warn("Failed to " + intent.operation.name().toLowerCase(Locale.ROOT)
             + " friend " + intent.target + ": " + reason);
@@ -731,5 +822,25 @@ public class FriendManager {
 
     HttpResponse<String> sendRequest(HttpRequest request) throws IOException, InterruptedException {
         return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    CompletableFuture<HttpResponse<String>> sendRequestAsync(HttpRequest request) {
+        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> awaitExpiryResponse(CompletableFuture<HttpResponse<String>> request)
+            throws IOException, InterruptedException {
+        try {
+            HttpResponse<String> response = request.get();
+            checkRunning();
+            return response;
+        } catch (ExecutionException e) {
+            throw new IOException("Expiry request failed", e.getCause());
+        } catch (CancellationException e) {
+            throw new IOException("Expiry request was cancelled", e);
+        } catch (InterruptedException e) {
+            request.cancel(true);
+            throw e;
+        }
     }
 }

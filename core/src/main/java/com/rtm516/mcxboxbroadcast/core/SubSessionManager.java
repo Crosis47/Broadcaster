@@ -8,6 +8,7 @@ import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -39,6 +40,11 @@ public class SubSessionManager extends SessionManagerCore {
     @Override
     public ScheduledExecutorService scheduledThread() {
         return parent.scheduledThread();
+    }
+
+    @Override
+    void onManualFriendRemoved(String xuid, Instant previousActivity) {
+        parent.checkManualRemoval(this, xuid, previousActivity);
     }
 
     @Override

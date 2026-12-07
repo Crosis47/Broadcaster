@@ -65,6 +65,10 @@ The configured address must serve `/v1/join` over HTTP or HTTPS. Broadcaster sen
 
 If the server is missing from the Minecraft friends list, check that Broadcaster started and reported successful Xbox session creation. If the server is listed but players cannot join, try a direct Bedrock connection first and check the target's signaling startup log. A successful Xbox session can still point to an unavailable endpoint.
 
+### Standalone friend expiry
+
+When friend expiry is enabled, Standalone records activity after forwarding a NetherNet answer for an offer with a validated Xbox identity. This measures signaling activity. The player's subsequent game login happens on the target server. The primary and sub-accounts share the same activity history, so one validated relay refreshes the timer for every account.
+
 ## Manager
 There is a web manager available for donators. After joining the relevent [GitHub sponsors](https://github.com/sponsors/rtm516) tier you will be able to access its builds at https://github.com/MCXboxBroadcast/Manager/releases
 
