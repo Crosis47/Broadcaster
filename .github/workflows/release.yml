@@ -46,7 +46,12 @@ jobs:
       - name: Resolve release version
         if: github.ref == 'refs/heads/master'
         id: version
-        run: python3 .github/scripts/release-version.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMPORTED_RELEASE_BASELINE: ${{ github.repository == 'Crosis47/MC-XBOXLiveBroadcaster' && '166' || '' }}
+        run: |
+          gh api --paginate --slurp 'repos/{owner}/{repo}/releases?per_page=100' > "$RUNNER_TEMP/releases.json"
+          python3 .github/scripts/release-version.py < "$RUNNER_TEMP/releases.json"
 
       - name: Set build number
         if: github.ref == 'refs/heads/master'
@@ -58,56 +63,20 @@ jobs:
         uses: gradle/actions/setup-gradle@v5
 
       - name: Build and test
+        if: steps.version.outputs.state != 'published'
         run: ./gradlew -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 build
 
       - name: Reserve release tag
         if: github.ref == 'refs/heads/master' && steps.version.outputs.already_tagged == 'false'
         run: git push origin "HEAD:refs/tags/$BUILD_NUMBER"
 
-      - name: Generate release notes
-        if: github.ref == 'refs/heads/master'
-        env:
-          PREVIOUS_BUILD: ${{ steps.version.outputs.previous }}
-        run: |
-          range=HEAD
-          if [[ -n "$PREVIOUS_BUILD" ]]; then
-            range="refs/tags/$PREVIOUS_BUILD..HEAD"
-          fi
-          git log --pretty=format:'* %s (%h)' "$range" > release_notes.md
-
-      - name: Stage GitHub release
-        if: github.ref == 'refs/heads/master'
-        uses: ncipollo/release-action@v1
-        with:
-          artifacts: bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar,bootstrap/standalone/build/libs/MCXboxBroadcastStandalone.jar,egg-m-c-xbox-broadcast.json
-          artifactErrorsFailBuild: true
-          allowUpdates: true
-          updateOnlyUnreleased: true
-          skipIfReleaseExists: true
-          bodyFile: release_notes.md
-          draft: true
-          prerelease: false
-          name: Build ${{ steps.version.outputs.number }} (master)
-          tag: ${{ steps.version.outputs.number }}
-
-      - name: Verify and publish staged assets
+      - name: Stage, verify and publish GitHub assets
         if: github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "$BUILD_NUMBER" --dir release-assets \
-            --pattern MCXboxBroadcastExtension.jar --pattern MCXboxBroadcastStandalone.jar \
-            --pattern egg-m-c-xbox-broadcast.json
-          unzip -tq release-assets/MCXboxBroadcastExtension.jar
-          unzip -tq release-assets/MCXboxBroadcastStandalone.jar
-          jq -e '.scripts.installation.script | length > 0' release-assets/egg-m-c-xbox-broadcast.json
-          draft=$(gh release view "$BUILD_NUMBER" --json isDraft --jq .isDraft)
-          if [[ "$draft" == true ]]; then
-            cmp bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar release-assets/MCXboxBroadcastExtension.jar
-            cmp bootstrap/standalone/build/libs/MCXboxBroadcastStandalone.jar release-assets/MCXboxBroadcastStandalone.jar
-            cmp egg-m-c-xbox-broadcast.json release-assets/egg-m-c-xbox-broadcast.json
-            gh release edit "$BUILD_NUMBER" --draft=false --latest
-          fi
+          RELEASE_STATE: ${{ steps.version.outputs.state }}
+          PREVIOUS_BUILD: ${{ steps.version.outputs.previous }}
+        run: bash .github/scripts/stage-release.sh "$RELEASE_STATE" "$PREVIOUS_BUILD"
 
       - name: Collect branch artifacts
         if: github.ref != 'refs/heads/master'

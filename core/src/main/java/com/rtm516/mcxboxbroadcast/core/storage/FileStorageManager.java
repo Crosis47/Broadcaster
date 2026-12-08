@@ -2,6 +2,7 @@ package com.rtm516.mcxboxbroadcast.core.storage;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.channels.FileChannel;
@@ -31,6 +32,8 @@ public class FileStorageManager implements StorageManager {
     private static final String SUB_SESSIONS = "sub_sessions.json";
     private static final String LAST_RESPONSE = "lastSessionResponse.json";
     private static final String CURRENT_RESPONSE = "currentSessionResponse.json";
+    private static final String REMOVAL_MARKER = ".removal-pending";
+    private static final String REMOVAL_MARKER_CONTENT = "MCXboxBroadcast sub-session removal\n";
     private static final String PLAYER_HISTORY = "player_history.db";
     private static final List<String> CACHE_FILES = List.of(CACHE, SUB_SESSIONS, LAST_RESPONSE, CURRENT_RESPONSE);
     private static final List<String> HISTORY_FILES = List.of(PLAYER_HISTORY, PLAYER_HISTORY + "-journal",
@@ -41,6 +44,7 @@ public class FileStorageManager implements StorageManager {
     private final String screenshotPath;
     private final PlayerHistoryStorage playerHistoryStorage;
     private boolean closed;
+    private boolean retired;
 
     public FileStorageManager(String cacheFolder, String screenshotPath) {
         this(Paths.get(cacheFolder), screenshotPath, null);
@@ -55,7 +59,7 @@ public class FileStorageManager implements StorageManager {
                 throw new NoSuchFileException(this.cacheFolder.toString());
             }
         } catch (IOException e) {
-            throw new RuntimeException("Failed to create cache folder", e);
+            throw new UncheckedIOException("Could not open cache directory " + cacheFolder.toAbsolutePath().normalize(), e);
         }
         this.playerHistoryStorage = history != null ? history : new SqlitePlayerHistoryStorage(this.cacheFolder.resolve(PLAYER_HISTORY));
     }
@@ -120,6 +124,9 @@ public class FileStorageManager implements StorageManager {
 
     private void write(String file, String data) throws IOException {
         synchronized (root) {
+            if (retired && !REMOVAL_MARKER.equals(file)) {
+                throw new IOException("Sub-session storage has been retired");
+            }
             Path filePath = cacheFolder.resolve(file);
             boolean folderExists = checkCacheFolder();
             // Keep legacy clearing for caches and dumps, including invalid credentials.
@@ -252,26 +259,65 @@ public class FileStorageManager implements StorageManager {
     }
 
     @Override
+    public void markRemovalPending() throws IOException {
+        synchronized (root) {
+            if (!removalPending()) {
+                write(REMOVAL_MARKER, REMOVAL_MARKER_CONTENT);
+            }
+        }
+    }
+
+    @Override
+    public boolean removalPending() throws IOException {
+        if (this == root) {
+            throw new IOException("Removal marker requires sub-session storage");
+        }
+        String marker = read(REMOVAL_MARKER, null);
+        if (marker != null && !REMOVAL_MARKER_CONTENT.equals(marker)) {
+            throw new IOException("Unexpected removal marker in sub-session storage: " + cacheFolder);
+        }
+        return marker != null;
+    }
+
+    @Override
     public void cleanup() throws IOException {
         if (this == root) {
             throw new IOException("Cleanup requires sub-session storage");
         }
         synchronized (root) {
+            retired = true;
             if (!checkCacheFolder()) {
                 return;
             }
+            boolean marked = removalPending();
             for (String file : CACHE_FILES) {
                 Path filePath = cacheFolder.resolve(file);
                 if (checkOwnedPath(filePath, false)) {
-                    Files.delete(filePath);
+                    root.deleteOwnedFile(filePath);
                 }
+            }
+            if (marked) {
+                Files.delete(cacheFolder.resolve(REMOVAL_MARKER));
             }
             try {
                 Files.delete(cacheFolder);
             } catch (DirectoryNotEmptyException ignored) {
                 // Unrelated content keeps its directory.
+            } catch (IOException failure) {
+                if (marked) {
+                    try {
+                        markRemovalPending();
+                    } catch (IOException restoreFailure) {
+                        failure.addSuppressed(restoreFailure);
+                    }
+                }
+                throw failure;
             }
         }
+    }
+
+    void deleteOwnedFile(Path path) throws IOException {
+        Files.delete(path);
     }
 
     @Override
@@ -298,7 +344,7 @@ public class FileStorageManager implements StorageManager {
 
                 connection = openDatabase(dbFile);
             } catch (ClassNotFoundException | SQLException e) {
-                throw new RuntimeException("Failed to setup player history database", e);
+                throw new IllegalStateException("Could not initialize the player history database at " + dbFile, e);
             }
         }
 

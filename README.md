@@ -67,7 +67,9 @@ OpenCollab snapshots are required for Cloudburst Bedrock codec and NetherNet tra
 
 Both JARs ship SQLite JNI for glibc Linux x86-64/ARM64, Windows x86-64/ARM64, macOS x86-64/ARM64, and FreeBSD x86-64. Standalone bundles JLine with JNA for these platforms and uses the stock Log4j console and file configuration. The native libraries need a writable, loadable temporary directory. The Geyser host supplies its API and logging implementation. The extension isolates the Cloudburst transport and protocol, Netty, and the Java Brotli/Zstandard auth decoders. Cloudburst math keeps its service names for lookup by the host thread.
 
-Rerun a failed master release from the original Actions run to recover the same version while its tag is the latest numbered tag. A retry repairs a partial draft or reuses published GitHub assets. Modrinth verifies any existing upload against the released JAR. Modrinth publication and Manager dispatch are upstream-only.
+Rerun a failed master release from the original Actions run while its tag is the highest numbered tag. The retry replaces draft assets and verifies the downloaded bytes against the build before publishing. Once GitHub publishes the release, a retry reuses its assets for downstream publication. Modrinth verifies any existing upload against the released JAR. Modrinth publication and Manager dispatch are upstream-only.
+
+If a draft is stranded and you want to release a newer master commit, delete the abandoned draft in GitHub Releases and leave its numbered Git tag in place. Release the newer commit through the normal workflow. The reserved number stays consumed, and the new release notes include changes since the last published numbered release. The fork uses imported upstream tag `166` as the notes boundary for its first release. A higher reservation blocks retries of the old release build. Docker checks GitHub's current latest release before updating the `master` and `latest` image tags.
 
 ### NetherNet signaling endpoint
 
@@ -110,6 +112,8 @@ Place `screenshot.jpg` next to `config.yml` to sync an optional featured image o
 The best settings for this image are `1200x675`, quality `90` and chroma subsampling `4:2:0`.
 
 Broadcaster reuses a matching featured image or requests that a new upload be featured. Existing gallery media is preserved. If the screenshot matches an unfeatured item, select that item on the profile page. Sync can also stop if the gallery response cannot confirm featuring or serves images from an unsupported host. Confirmed changes can take a few minutes to appear in-game.
+
+Gallery downloads use HTTPS on `persona.franchise.minecraft-services.net`, `persona-secondary.franchise.minecraft-services.net`, or `cdn.gatherings.franchise.minecraft-services.net`. Only the two Persona hosts receive gallery credentials.
 
 ## Commands
 For the extension version prefix with `/mcxboxbroadcast`

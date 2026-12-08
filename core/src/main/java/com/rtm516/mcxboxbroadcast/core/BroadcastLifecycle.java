@@ -7,7 +7,9 @@ import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
+import com.rtm516.mcxboxbroadcast.core.notifications.NotificationManager;
 import com.rtm516.mcxboxbroadcast.core.ping.PingUtil;
+import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import io.netty.handler.codec.http.websocketx.WebSocketClientHandshakeException;
 import io.netty.handler.timeout.ReadTimeoutException;
 import net.lenni0451.commons.httpclient.exceptions.HttpRequestException;
@@ -29,47 +31,88 @@ import java.util.function.Supplier;
 /** Owns platform startup and metadata updates until the manager hands transport recovery to core. */
 public final class BroadcastLifecycle {
     private final CoreConfig config;
+    private final Logger logger;
     private final Supplier<SessionManager> managers;
-    private final SessionInfo defaults;
     private final InetSocketAddress target;
     private final Consumer<Generation> startup;
     private final Consumer<Generation> refresh;
     private final boolean reportWrites;
     private volatile Generation current;
+    private SessionInfo lastDetails;
     private boolean stopped;
 
-    public BroadcastLifecycle(CoreConfig config, Supplier<SessionManager> managers, SessionInfo defaults,
+    public BroadcastLifecycle(CoreConfig config, Logger logger, Supplier<SessionManager> managers, SessionInfo defaults,
                               Consumer<Generation> startup, Consumer<Generation> refresh, boolean reportWrites) {
         this.config = config;
+        this.logger = logger;
         this.managers = managers;
-        this.defaults = defaults.copy();
+        this.lastDetails = defaults.copy();
         this.target = PingUtil.signalingAddress(defaults.getIp(), defaults.getPort());
         this.startup = startup;
         this.refresh = refresh;
         this.reportWrites = reportWrites;
     }
 
+    /** Transfers storage ownership to the new manager, or closes it if construction fails. */
+    public static SessionManager createManager(StorageManager storage, NotificationManager notifications, Logger logger) {
+        try {
+            return new SessionManager(storage, notifications, logger);
+        } catch (RuntimeException | Error failure) {
+            try {
+                storage.close();
+            } catch (IOException | RuntimeException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            throw failure;
+        }
+    }
+
     public Generation current() {
         return current;
     }
 
-    public void restart() {
-        restart(null);
+    /** Returns whether a new generation was configured and its startup scheduled. */
+    public boolean restart() {
+        return restart(null);
     }
 
-    private synchronized void restart(Generation expected) {
+    private synchronized boolean restart(Generation expected) {
         if (stopped || (expected != null && (expected != current || !expected.active))) {
-            return;
+            return false;
         }
-        SessionInfo details = defaults;
         if (current != null) {
-            current.close(true);
-            details = current.snapshot();
+            Generation previous = current;
+            current = null;
+            previous.close(true);
+            lastDetails = previous.snapshot();
         }
-        Generation next = new Generation(managers.get(), details);
-        current = next;
-        next.manager.restartCallback(() -> restart(next));
-        next.schedule(() -> createSession(next, 0), Duration.ZERO);
+        SessionManager manager = null;
+        try {
+            manager = managers.get();
+            manager.setSessionConfig(config.session());
+            Generation next = new Generation(manager, lastDetails);
+            manager.restartCallback(() -> restart(next));
+            current = next;
+            next.schedule(() -> createSession(next, 0), Duration.ZERO);
+            return true;
+        } catch (RuntimeException failure) {
+            Generation failed = current;
+            current = null;
+            try {
+                if (failed != null) {
+                    failed.close(true);
+                } else if (manager != null) {
+                    manager.shutdown();
+                }
+            } catch (RuntimeException closeFailure) {
+                failure.addSuppressed(closeFailure);
+            }
+            String reason = failure.getMessage();
+            logger.error("Failed to set up MCXboxBroadcast. "
+                + (reason == null || reason.isBlank() ? failure.getClass().getSimpleName() : reason));
+            logger.debug(logger.getStackTrace(failure));
+            return false;
+        }
     }
 
     public synchronized void stop() {
@@ -201,7 +244,6 @@ public final class BroadcastLifecycle {
         private Generation(SessionManager manager, SessionInfo details) {
             this.manager = manager;
             this.details = details.copy();
-            manager.setSessionConfig(config.session());
         }
 
         public Logger logger() {

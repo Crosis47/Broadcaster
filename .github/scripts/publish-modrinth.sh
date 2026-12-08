@@ -20,7 +20,8 @@ case "$status" in
         echo "Modrinth build $BUILD_NUMBER already contains this artifact"
         ;;
     404)
-        ./gradlew :bootstrap-geyser:modrinth "-PmodrinthJar=$jar"
+        ./gradlew -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 \
+            :bootstrap-geyser:modrinth "-PmodrinthJar=$jar"
         ;;
     *)
         echo "Modrinth build lookup failed (HTTP $status)" >&2

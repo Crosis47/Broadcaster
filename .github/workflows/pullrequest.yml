@@ -1,14 +1,19 @@
 name: Build Pull Request
 
-on: 
+on:
   pull_request:
-    paths-ignore:
-      - '.gitignore'
-      - 'egg-m-c-xbox-broadcast.json'
-      - 'LICENSE'
-      - 'README.md'
-      - '.github/**'
-      - '!.github/workflows/pullrequest.yml'
+    paths:
+      - '**'
+      - '!.gitignore'
+      - '!LICENSE'
+      - '!README.md'
+      - '!.github/**'
+      - '.github/workflows/pullrequest.yml'
+      - '.github/workflows/release.yml'
+      - '.github/scripts/**'
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -16,6 +21,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check release retries and installer offline
+        run: python3 .github/scripts/test-release.py
       - name: Validate Gradle Wrapper
         uses: gradle/actions/wrapper-validation@v5
       - name: Set up JDKs 17 and 21

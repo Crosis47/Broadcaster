@@ -295,6 +295,91 @@ class FriendManagerTest {
     }
 
     @ParameterizedTest
+    @ValueSource(ints = {429, 503})
+    void persistentPendingRequestRecoversAfterTransientExhaustion(int status) {
+        try (var account = new Account(directory)) {
+            account.xbox.add(200, FRIENDS);
+            for (int attempt = 0; attempt < 3; attempt++) {
+                account.xbox.add(503, "");
+            }
+            account.xbox.add(status, "", "Retry-After", "20");
+            account.friends.acceptPendingFriendRequests();
+            account.clock.advance(Duration.ofSeconds(7));
+            assertEquals(List.of("GET", "PUT", "PUT", "PUT", "PUT"), account.methods());
+            assertTrue(account.clock.tasks.isEmpty());
+
+            for (int signal = 0; signal < 3; signal++) {
+                account.xbox.add(200, FRIENDS);
+                account.friends.acceptPendingFriendRequests();
+                account.friends.acceptPendingFriendRequests();
+                account.runReady();
+                assertTrue(account.clock.tasks.isEmpty());
+                account.clock.advance(Duration.ofSeconds(6));
+            }
+            assertEquals(List.of("GET", "PUT", "PUT", "PUT", "PUT", "GET", "GET", "GET"), account.methods());
+
+            account.clock.advance(Duration.ofSeconds(2));
+            assertEquals(8, account.methods().size());
+            account.xbox.add(200, FRIENDS);
+            account.xbox.add(200, ADDED);
+            account.friends.acceptPendingFriendRequests();
+            account.runReady();
+            assertEquals(List.of("GET", "PUT", "PUT", "PUT", "PUT", "GET", "GET", "GET", "GET", "PUT"), account.methods());
+            assertEquals(List.of("seen 123"), account.history.changes);
+            assertTrue(account.clock.tasks.isEmpty());
+        }
+    }
+
+    @Test
+    void terminalFailureStaysSuppressedWhileTheSameRequestIsPending() {
+        try (var account = new Account(directory)) {
+            account.xbox.add(200, FRIENDS);
+            account.xbox.add(403, "");
+            account.friends.acceptPendingFriendRequests();
+            account.runReady();
+
+            for (int poll = 0; poll < 3; poll++) {
+                account.clock.advance(Duration.ofMinutes(1));
+                account.xbox.add(200, FRIENDS);
+                account.friends.acceptPendingFriendRequests();
+                account.runReady();
+            }
+            assertEquals(List.of("GET", "PUT", "GET", "GET", "GET"), account.methods());
+            assertTrue(account.clock.tasks.isEmpty());
+
+            account.xbox.add(200, EMPTY);
+            account.friends.acceptPendingFriendRequests();
+            account.runReady();
+            account.xbox.add(200, FRIENDS);
+            account.xbox.add(200, ADDED);
+            account.friends.acceptPendingFriendRequests();
+            account.runReady();
+            assertEquals(List.of("GET", "PUT", "GET", "GET", "GET", "GET", "GET", "PUT"), account.methods());
+        }
+    }
+
+    @Test
+    void explicitRemovalSupersedesAutomaticAddDuringBackoff() {
+        try (var account = new Account(directory)) {
+            account.xbox.add(200, FRIENDS);
+            account.xbox.add(429, "", "Retry-After", "20");
+            account.friends.acceptPendingFriendRequests();
+            account.runReady();
+            assertEquals(Duration.ofSeconds(20), account.clock.nextDelay());
+
+            account.xbox.add(204, "");
+            account.xbox.add(200, EMPTY);
+            account.friends.remove("123", "Player");
+            account.friends.acceptPendingFriendRequests();
+            account.runReady();
+            assertEquals(List.of("GET", "PUT", "DELETE", "GET"), account.methods());
+            account.clock.advance(Duration.ofSeconds(20));
+            assertEquals(4, account.methods().size());
+            assertTrue(account.clock.tasks.isEmpty());
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {1011, 1049})
     void restrictionDeclinesAndNotifiesOnce(int code) {
         try (var account = new Account(directory)) {

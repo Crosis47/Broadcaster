@@ -16,7 +16,6 @@ import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.net.ConnectException;
-import java.net.InetAddress;
 import java.net.ProtocolException;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
@@ -36,8 +35,6 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
@@ -48,8 +45,9 @@ import java.util.function.Supplier;
 
 public class GalleryManager {
     private static final URI GALLERY = URI.create(Constants.GALLERY);
-    // Minecraft Bedrock's service discovery advertises this production Persona endpoint.
+    // Minecraft Bedrock's service discovery advertises these production Persona and CDN endpoints.
     private static final String SECONDARY_PERSONA_HOST = "persona-secondary.franchise.minecraft-services.net";
+    private static final String MEDIA_CDN_HOST = "cdn.gatherings.franchise.minecraft-services.net";
     private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final int IMAGE_LIMIT = 4 * 1024 * 1024;
     private static final int GALLERY_LIST_LIMIT = 8 * 1024 * 1024;
@@ -157,8 +155,9 @@ public class GalleryManager {
         } catch (IllegalArgumentException e) {
             throw new IOException("Invalid gallery image URL");
         }
-        HttpRequest.Builder request = checkedHttpsRequest(uri);
-        if (isGalleryHost(uri) || SECONDARY_PERSONA_HOST.equalsIgnoreCase(uri.getHost())) {
+        checkDestination(uri);
+        HttpRequest.Builder request = HttpRequest.newBuilder(uri).timeout(REQUEST_TIMEOUT);
+        if (isPersonaHost(uri)) {
             request.header("Authorization", authorization);
         }
         return get("gallery image (" + uri.getHost() + ")", request.GET().build(), IMAGE_LIMIT, deadline);
@@ -173,7 +172,7 @@ public class GalleryManager {
                 response = exchange.send(request, limit, deadline);
             } catch (IOException e) {
                 failure = new IOException(operation + ": " + describeRequestFailure(e));
-                if (e instanceof NonPublicImageAddressException || responseLimitFailure(e) != null) {
+                if (responseLimitFailure(e) != null) {
                     break;
                 }
                 continue;
@@ -222,19 +221,27 @@ public class GalleryManager {
         if (!isGalleryHost(uri)) {
             throw new IOException("Unapproved gallery authorization destination");
         }
-        return checkedHttpsRequest(uri).header("Authorization", authorization);
+        checkDestination(uri);
+        return HttpRequest.newBuilder(uri).timeout(REQUEST_TIMEOUT).header("Authorization", authorization);
     }
 
     private static boolean isGalleryHost(URI uri) {
         return GALLERY.getHost().equalsIgnoreCase(uri.getHost());
     }
 
-    private static HttpRequest.Builder checkedHttpsRequest(URI uri) throws IOException {
+    private static boolean isPersonaHost(URI uri) {
+        return isGalleryHost(uri) || SECONDARY_PERSONA_HOST.equalsIgnoreCase(uri.getHost());
+    }
+
+    private static void checkDestination(URI uri) throws IOException {
         if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
                 || (uri.getPort() != -1 && uri.getPort() != 443) || uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
             throw new IOException("Invalid HTTPS gallery destination");
         }
-        return HttpRequest.newBuilder(uri).timeout(REQUEST_TIMEOUT);
+        // Check the exact hostname used by the JDK client for routing and TLS verification.
+        if (!isPersonaHost(uri) && !MEDIA_CDN_HOST.equalsIgnoreCase(uri.getHost())) {
+            throw new IOException("Unsupported gallery image host: " + uri.getHost());
+        }
     }
 
     private static byte[] getImageHash(byte[] bytes) throws IOException {
@@ -305,10 +312,15 @@ public class GalleryManager {
     }
 
     static Response send(HttpRequest request, int limit, long deadline) throws IOException, InterruptedException {
-        long requestDeadline = System.nanoTime() + Math.min(REQUEST_TIMEOUT.toNanos(), deadline - System.nanoTime());
-        if ("https".equalsIgnoreCase(request.uri().getScheme()) && !isGalleryHost(request.uri())) {
-            resolvePublicImageHost(request.uri().getHost(), requestDeadline);
+        checkDestination(request.uri());
+        if (!isPersonaHost(request.uri()) && request.headers().firstValue("Authorization").isPresent()) {
+            throw new IOException("Unapproved gallery authorization destination");
         }
+        return sendBounded(request, limit, deadline);
+    }
+
+    static Response sendBounded(HttpRequest request, int limit, long deadline) throws IOException, InterruptedException {
+        long requestDeadline = System.nanoTime() + Math.min(REQUEST_TIMEOUT.toNanos(), deadline - System.nanoTime());
         long remaining = requestDeadline - System.nanoTime();
         if (remaining <= 0) {
             throw new HttpTimeoutException("Gallery sync timed out");
@@ -330,52 +342,6 @@ public class GalleryManager {
                 future.cancel(true);
             }
         }
-    }
-
-    private static void resolvePublicImageHost(String host, long deadline) throws IOException, InterruptedException {
-        long remaining = deadline - System.nanoTime();
-        if (remaining <= 0) {
-            throw new HttpTimeoutException("Gallery request timed out");
-        }
-        var lookup = CompletableFuture.supplyAsync(() -> {
-            try {
-                return InetAddress.getAllByName(host);
-            } catch (UnknownHostException e) {
-                throw new CompletionException(e);
-            }
-        });
-        try {
-            for (InetAddress address : lookup.get(remaining, TimeUnit.NANOSECONDS)) {
-                if (!isPublicImageAddress(address)) {
-                    throw new NonPublicImageAddressException();
-                }
-            }
-        } catch (TimeoutException e) {
-            throw new HttpTimeoutException("Gallery DNS lookup timed out");
-        } catch (ExecutionException e) {
-            throw new IOException(e.getCause());
-        } finally {
-            if (!lookup.isDone()) {
-                lookup.cancel(true);
-            }
-        }
-    }
-
-    private static boolean isPublicImageAddress(InetAddress address) {
-        if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress()
-                || address.isSiteLocalAddress() || address.isMulticastAddress()) {
-            return false;
-        }
-        byte[] bytes = address.getAddress();
-        int first = Byte.toUnsignedInt(bytes[0]);
-        int second = Byte.toUnsignedInt(bytes[1]);
-        if (bytes.length == 16) {
-            // Only global unicast. Exclude 6to4 and Teredo, which embed an IPv4 destination.
-            return (first & 0xe0) == 0x20 && !(first == 0x20 && second == 2)
-                && !(first == 0x20 && second == 1 && bytes[2] == 0 && bytes[3] == 0);
-        }
-        return first != 0 && first < 224 && !(first == 100 && second >= 64 && second <= 127)
-            && !(first == 198 && (second == 18 || second == 19));
     }
 
     static String describeRequestFailure(Throwable failure) {
@@ -409,9 +375,6 @@ public class GalleryManager {
             if (cause instanceof ProtocolException) {
                 return "invalid HTTP response";
             }
-            if (cause instanceof NonPublicImageAddressException) {
-                return "gallery image destination resolves to a non-public address";
-            }
             unexpectedEnd |= cause instanceof EOFException;
             connectionFailed |= cause instanceof ConnectException;
             socketFailed |= cause instanceof SocketException;
@@ -435,8 +398,6 @@ public class GalleryManager {
     }
 
     private record ResponseStatus(int code, HttpClient.Version version) {}
-
-    private static final class NonPublicImageAddressException extends IOException {}
 
     private static final class RequestFailure extends IOException {
         private final ResponseStatus response;

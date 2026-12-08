@@ -37,18 +37,22 @@ public class StandaloneMain {
             details.setIp("auto".equals(host) ? "127.0.0.1" : host);
             details.setPort(ConfigLoader.resolveRemotePort(config.session().remotePort(), () -> 19132));
             var notifications = new SlackNotificationManager(logger, config.notifications());
-            broadcast = new BroadcastLifecycle(config,
-                () -> new SessionManager(new FileStorageManager("./cache", "./screenshot.jpg"), notifications, logger),
+            broadcast = new BroadcastLifecycle(config, logger,
+                () -> BroadcastLifecycle.createManager(new FileStorageManager("./cache", "./screenshot.jpg"), notifications, logger),
                 details, generation -> {},
                 generation -> updateSessionInfo(generation, config.session()), true);
-        } catch (IOException | IllegalArgumentException e) {
+        } catch (IOException | IllegalArgumentException | SecurityException e) {
             logger.error("Failed to configure MCXboxBroadcast Standalone. " + e.getMessage());
+            System.exit(1);
             return;
         }
 
         lifecycle = broadcast;
         Runtime.getRuntime().addShutdownHook(new Thread(StandaloneMain::stop, "MCXboxBroadcast Shutdown"));
-        broadcast.restart();
+        if (!broadcast.restart()) {
+            System.exit(1);
+            return;
+        }
         logger.start();
     }
 

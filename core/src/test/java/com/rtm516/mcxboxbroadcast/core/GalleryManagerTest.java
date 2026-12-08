@@ -83,7 +83,7 @@ class GalleryManagerTest {
             var limitedGallery = new GalleryManager(new QuietLogger(), () -> "123", () -> "test-token",
                 (request, limit, deadline) -> {
                     requests.add(request);
-                    return GalleryManager.send(loopbackGet(server, "/oversized"), 4, deadline);
+                    return GalleryManager.sendBounded(loopbackGet(server, "/oversized"), 4, deadline);
                 });
             assertFalse(limitedGallery.setShowcase(screenshot().toFile()));
             assertEquals(List.of("GET"), methods());
@@ -94,7 +94,7 @@ class GalleryManagerTest {
 
     private static String failureFor(HttpServer server, String path, int limit) {
         IOException error = assertThrows(IOException.class,
-            () -> GalleryManager.send(loopbackGet(server, path), limit, System.nanoTime() + Duration.ofSeconds(4).toNanos()));
+            () -> GalleryManager.sendBounded(loopbackGet(server, path), limit, System.nanoTime() + Duration.ofSeconds(4).toNanos()));
         return GalleryManager.describeRequestFailure(error);
     }
 
@@ -122,7 +122,7 @@ class GalleryManagerTest {
                 (request, limit, deadline) -> {
                     requests.add(request);
                     if (request.uri().getPath().endsWith("/xuid/123")) {
-                        return GalleryManager.send(loopbackGet(server, "/list"), limit, deadline);
+                        return GalleryManager.sendBounded(loopbackGet(server, "/list"), limit, deadline);
                     }
                     assertTrue(request.uri().getPath().endsWith("/image/match"));
                     assertEquals(4 * 1024 * 1024, limit);
@@ -238,7 +238,7 @@ class GalleryManagerTest {
         assertFalse(gallery.setShowcase(screenshot.toFile()));
         assertEquals(List.of("GET"), methods());
 
-        list(item("outside", true).replace("persona.franchise.minecraft-services.net", "cdn.invalid"));
+        list(item("outside", true).replace("persona.franchise.minecraft-services.net", "cdn.gatherings.franchise.minecraft-services.net"));
         respond(302, "");
         assertFalse(gallery.setShowcase(screenshot.toFile()));
         assertEquals(List.of("GET", "GET", "GET"), methods());
@@ -246,9 +246,9 @@ class GalleryManagerTest {
     }
 
     @Test
-    void fetchesGalleryProvidedHttpsImageWithoutForwardingAuthorization() throws IOException {
+    void fetchesApprovedCdnImageWithoutForwardingAuthorization() throws IOException {
         Path screenshot = screenshot();
-        String asset = "https://cdn.example.com/image/match?signature=opaque%2Bvalue";
+        String asset = "https://cdn.gatherings.franchise.minecraft-services.net/public/image/match?signature=opaque%2Bvalue";
         list(item("match", true).replace("https://persona.franchise.minecraft-services.net/image/match", asset));
         responses.add(new GalleryManager.Response(200, Files.readAllBytes(screenshot)));
 
@@ -274,7 +274,7 @@ class GalleryManagerTest {
     }
 
     @Test
-    void reportsAnUnknownImageHostWithoutLoggingTheSignedUrlOrSendingTheToken() throws IOException {
+    void skipsAnUnsupportedHostWithoutLoggingTheSignedUrlOrUploading() throws IOException {
         var warnings = new ArrayList<String>();
         var logger = new QuietLogger() {
             @Override public void warn(String message) { warnings.add(message); }
@@ -282,23 +282,34 @@ class GalleryManagerTest {
         String host = "persona-secondary.franchise.minecraft-services.net.example.com";
         var unauthorizedGallery = new GalleryManager(logger, () -> "123", () -> "test-token", (request, limit, deadline) -> {
             requests.add(request);
-            if (request.uri().getHost().equals(host)) {
-                assertTrue(request.headers().firstValue("Authorization").isEmpty());
-            }
+            assertNotEquals(host, request.uri().getHost());
             return responses.remove();
         });
         list(item("match", true).replace("https://persona.franchise.minecraft-services.net/image/match",
             "https://" + host + "/private-path?signature=private-query"));
-        respond(401, "private-body");
 
         assertFalse(unauthorizedGallery.setShowcase(screenshot().toFile()));
+        assertEquals(List.of("GET"), methods());
+        assertEquals(List.of("Showcase image sync could not be confirmed: Unsupported gallery image host: " + host), warnings);
+    }
+
+    @Test
+    void skipsUnsupportedItemAndReusesALaterFeaturedMatch() throws IOException {
+        Path screenshot = screenshot();
+        list(item("outside", true).replace("persona.franchise.minecraft-services.net", "other.example.com"),
+            item("match", true));
+        responses.add(new GalleryManager.Response(200, Files.readAllBytes(screenshot)));
+
+        assertTrue(gallery.setShowcase(screenshot.toFile()));
         assertEquals(List.of("GET", "GET"), methods());
-        assertEquals(List.of("Showcase image sync could not be confirmed: gallery image (" + host + ") returned HTTP 401"), warnings);
+        assertEquals("/image/match", requests.getLast().uri().getPath());
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"http://cdn.example.com/image/match", "https://cdn.example.com:8443/image/match",
-            "https://user@cdn.example.com/image/match", "https://cdn.example.com/image/match#fragment"})
+    @ValueSource(strings = {"http://persona.franchise.minecraft-services.net/image/match",
+            "https://persona.franchise.minecraft-services.net:8443/image/match",
+            "https://user@persona.franchise.minecraft-services.net/image/match",
+            "https://persona.franchise.minecraft-services.net/image/match#fragment"})
     void rejectsUnsafeImageUrlsFromGallery(String destination) throws IOException {
         list(item("match", true).replace("https://persona.franchise.minecraft-services.net/image/match", destination));
         assertFalse(gallery.setShowcase(screenshot().toFile()));
@@ -306,13 +317,23 @@ class GalleryManagerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"127.0.0.1", "[::1]", "169.254.169.254", "100.64.0.1"})
-    void blocksNonPublicImageDestinationsBeforeConnecting(String host) {
+    @ValueSource(strings = {"127.0.0.1", "[::1]", "169.254.169.254", "100.64.0.1",
+            "cdn.example.com", "other.franchise.minecraft-services.net"})
+    void transportBlocksUnapprovedHostsBeforeConnecting(String host) {
         URI image = URI.create("https://" + host + "/image/match");
         var request = HttpRequest.newBuilder(image).GET().build();
         IOException failure = assertThrows(IOException.class,
             () -> GalleryManager.send(request, 1024, System.nanoTime() + Duration.ofSeconds(4).toNanos()));
-        assertEquals("gallery image destination resolves to a non-public address", GalleryManager.describeRequestFailure(failure));
+        assertEquals("Unsupported gallery image host: " + host, failure.getMessage());
+    }
+
+    @Test
+    void transportRejectsAuthorizationForTheApprovedCdn() {
+        URI image = URI.create("https://cdn.gatherings.franchise.minecraft-services.net/public/image/match");
+        var request = HttpRequest.newBuilder(image).header("Authorization", "test-token").GET().build();
+        IOException failure = assertThrows(IOException.class,
+            () -> GalleryManager.send(request, 1024, System.nanoTime() + Duration.ofSeconds(4).toNanos()));
+        assertEquals("Unapproved gallery authorization destination", failure.getMessage());
     }
 
     private Path screenshot() throws IOException {

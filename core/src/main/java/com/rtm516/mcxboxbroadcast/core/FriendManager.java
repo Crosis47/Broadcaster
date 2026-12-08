@@ -23,6 +23,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -87,6 +88,7 @@ public class FriendManager {
     private final Map<String, Intent> intents = new LinkedHashMap<>();
     private final Map<Operation, Long> limits = new EnumMap<>(Operation.class);
     private final Set<String> suppressedRequests = new HashSet<>();
+    private final Map<String, Long> pendingAddCooldowns = new HashMap<>();
     private long intentSequence;
     private ScheduledFuture<?> drainTask;
     private long drainDeadline;
@@ -456,7 +458,7 @@ public class FriendManager {
             retryIntent(intent, false, Duration.ZERO, e instanceof IOException ? "I/O failure" : "invalid success response");
         } catch (AuthenticationException e) {
             if (terminalAuth(e)) {
-                finishFailure(intent, e.getMessage());
+                finishFailure(intent, e.getMessage(), true);
             } else {
                 retryIntent(intent, false, Duration.ofSeconds(15), "authentication unavailable");
             }
@@ -549,7 +551,7 @@ public class FriendManager {
                 }
             }
         } else {
-            finishFailure(intent, "HTTP " + status + (code < 0 ? "" : ", People code " + code));
+            finishFailure(intent, "HTTP " + status + (code < 0 ? "" : ", People code " + code), true);
         }
     }
 
@@ -576,7 +578,7 @@ public class FriendManager {
         } catch (IOException | AuthenticationException e) {
             logger.debug("Failed to decline friend request from " + target);
         }
-        if (finishFailure(intent, "Xbox account restrictions")) {
+        if (finishFailure(intent, "Xbox account restrictions", true)) {
             var notifications = sessionManager.notificationManager();
             if (notifications != null && !isCancelled() && !intent.requester.isStopped()) {
                 try {
@@ -588,12 +590,14 @@ public class FriendManager {
         }
     }
 
-    private synchronized boolean finishFailure(Intent intent, String reason) {
+    private synchronized boolean finishFailure(Intent intent, String reason, boolean terminal) {
         if (!isCurrent(intent)) {
             return false;
         }
         finish(intent, MutationOutcome.FAILED);
-        suppressRequest(intent);
+        if (terminal) {
+            suppressRequest(intent);
+        }
         logger.warn("Failed to " + intent.operation.name().toLowerCase(Locale.ROOT)
             + " friend " + intent.target + ": " + reason);
         return true;
@@ -610,7 +614,11 @@ public class FriendManager {
         }
         if (isCurrent(intent)) {
             if (++intent.failures >= MAX_ATTEMPTS) {
-                finishFailure(intent, reason + " after " + MAX_ATTEMPTS + " attempts");
+                if (autoFriend && intent.operation == Operation.ADD) {
+                    // A fresh poll may admit another batch after the final backoff expires.
+                    pendingAddCooldowns.put(intent.target.xuid(), now + delay);
+                }
+                finishFailure(intent, reason + " after " + MAX_ATTEMPTS + " attempts", false);
             } else {
                 intent.retryAt = now + delay;
             }
@@ -643,13 +651,16 @@ public class FriendManager {
                 }
                 pollFailures = 0;
                 pollRetryAt = null;
+                long now = sessionManager.nanoTime();
+                pendingAddCooldowns.values().removeIf(deadline -> remaining(deadline, now) == 0);
                 Set<String> pending = new HashSet<>();
                 for (JsonObject row : rows) {
                     String xuid = XboxResponse.string(row.get("xuid"));
                     if (((Long.parseUnsignedLong(xuid) >>> 52) == 1) || !pending.add(xuid)) {
                         continue;
                     }
-                    if (!suppressedRequests.contains(xuid) && !intents.containsKey(xuid)) {
+                    if (!suppressedRequests.contains(xuid) && !pendingAddCooldowns.containsKey(xuid)
+                        && !intents.containsKey(xuid)) {
                         String gamertag = XboxResponse.string(row.get("gamertag"));
                         Target target = new Target(xuid, gamertag == null ? "Unknown" : gamertag);
                         intents.put(xuid, new Intent(target, Operation.ADD, sessionManager, ++intentSequence));

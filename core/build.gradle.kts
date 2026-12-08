@@ -23,6 +23,20 @@ dependencies {
     implementation(libs.configurate.yaml)
 }
 
+tasks.compileJava {
+    doLast {
+        val mappings = destinationDirectory
+            .file("org/spongepowered/configurate/interfaces/interface_mappings.properties").get().asFile
+        // Configurate's processor uses Properties.store, which adds a date comment on JDK 21.
+        val dateComment = Regex("""^#[A-Z][a-z]{2} [A-Z][a-z]{2} \d{2} \d{2}:\d{2}:\d{2} \S+ \d{4}\r?\n""")
+        val contents = mappings.readText(Charsets.ISO_8859_1)
+        val normalized = dateComment.replaceFirst(contents, "")
+        if (normalized != contents) {
+            mappings.writeText(normalized, Charsets.ISO_8859_1)
+        }
+    }
+}
+
 testing {
     suites {
         val test by getting(JvmTestSuite::class) {

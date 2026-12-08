@@ -4,6 +4,7 @@ import com.google.gson.JsonParser;
 import com.rtm516.mcxboxbroadcast.core.configs.ConfigLoader;
 import com.rtm516.mcxboxbroadcast.core.configs.CoreConfig;
 import com.rtm516.mcxboxbroadcast.core.exceptions.AgeVerificationException;
+import com.rtm516.mcxboxbroadcast.core.exceptions.AuthenticationCancelledException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionCreationException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionUpdateException;
 import com.rtm516.mcxboxbroadcast.core.exceptions.SessionRateLimitException;
@@ -76,6 +77,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -142,7 +144,7 @@ class SessionLifecycleTest {
         manager.failures.add(new SessionCreationException("Relay unavailable", new ClosedChannelException()));
         manager.failures.add(new SessionRateLimitException("Xbox activity handle creation", "25"));
         manager.failures.add(new SessionCreationException("Xbox activity handle unavailable", new XboxResponse.StatusException(503)));
-        var lifecycle = new BroadcastLifecycle(config, () -> manager,
+        var lifecycle = new BroadcastLifecycle(config, manager.log, () -> manager,
             new SessionInfo("Host", "World", 1, 10, "localhost", 19132), generation -> {}, generation -> {}, true);
         try {
             lifecycle.restart();
@@ -180,7 +182,7 @@ class SessionLifecycleTest {
         var next = new TestBootstrapManager();
         var managers = new ArrayDeque<>(List.of(old, next));
         var lateProbe = new CompletableFuture<String>();
-        var lifecycle = new BroadcastLifecycle(config, managers::removeFirst,
+        var lifecycle = new BroadcastLifecycle(config, old.log, managers::removeFirst,
             new SessionInfo("Initial host", "Initial world", 1, 10, "localhost", 19132), generation -> {
                 if (!lateProbe.isDone()) {
                     generation.probe(() -> lateProbe).thenAccept(host -> generation.updateDetails(details -> details.setHostName(host)));
@@ -224,7 +226,7 @@ class SessionLifecycleTest {
         var config = ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone");
         var manager = new TestBootstrapManager();
         manager.failures.add(new AgeVerificationException("Complete Xbox age verification before retrying.", null));
-        var lifecycle = new BroadcastLifecycle(config, () -> manager,
+        var lifecycle = new BroadcastLifecycle(config, manager.log, () -> manager,
             new SessionInfo("Host", "World", 1, 10, "localhost", 19132), generation -> {}, generation -> {}, false);
         try {
             lifecycle.restart();
@@ -249,7 +251,7 @@ class SessionLifecycleTest {
         oldHistory.lastSeen("123", Instant.EPOCH);
         var old = new TestBootstrapManager(original);
         var created = new ArrayList<TestBootstrapManager>();
-        var lifecycle = new BroadcastLifecycle(config, () -> {
+        var lifecycle = new BroadcastLifecycle(config, old.log, () -> {
             TestBootstrapManager manager;
             if (created.isEmpty()) {
                 manager = old;
@@ -271,6 +273,67 @@ class SessionLifecycleTest {
             lifecycle.stop();
         }
         assertThrows(IOException.class, () -> replacement.lastSeen("123"));
+    }
+
+    @Test
+    void failedManagerSetupLeavesNoCurrentGenerationAndCanBeRetried(@TempDir Path directory) throws Exception {
+        var config = ConfigLoader.loadConfig(directory.resolve("config.yml").toFile(), "Standalone");
+        Path blocked = Files.writeString(directory.resolve("blocked-cache"), "preserve");
+        Supplier<SessionManager> unavailable = () -> BroadcastLifecycle.createManager(
+            new FileStorageManager(blocked.toString(), null), null, new TestLogger());
+        var old = new TestBootstrapManager();
+        var replacement = new TestBootstrapManager();
+        var factories = new ArrayDeque<Supplier<SessionManager>>(List.of(unavailable, () -> old, unavailable, () -> replacement));
+        var log = new TestLogger();
+        var lifecycle = new BroadcastLifecycle(config, log, () -> factories.removeFirst().get(),
+            new SessionInfo("Host", "World", 1, 10, "localhost", 19132), generation -> {}, generation -> {}, false);
+        try {
+            assertFalse(lifecycle.restart());
+            assertNull(lifecycle.current());
+            assertEquals("Failed to set up MCXboxBroadcast. Could not open cache directory " + blocked, log.messages.getFirst());
+
+            assertTrue(lifecycle.restart());
+            var retired = lifecycle.current();
+            old.clock.advance(Duration.ZERO);
+            assertSame(old, retired.readyManager());
+            retired.updateDetails(details -> details.setHostName("Last known host"));
+
+            assertFalse(lifecycle.restart());
+            assertNull(lifecycle.current());
+            assertNull(retired.readyManager());
+            assertEquals(1, old.shutdowns);
+            old.restart();
+            assertEquals(1, factories.size());
+
+            assertTrue(lifecycle.restart());
+            replacement.clock.advance(Duration.ZERO);
+            assertSame(replacement, lifecycle.current().readyManager());
+            assertEquals("Last known host", replacement.sessionInfo().getHostName());
+            lifecycle.stop();
+            assertFalse(lifecycle.restart());
+        } finally {
+            lifecycle.stop();
+        }
+        assertEquals(1, replacement.shutdowns);
+        assertEquals("preserve", Files.readString(blocked));
+    }
+
+    @Test
+    void failedManagerConstructionClosesOpenedStorage(@TempDir Path directory) throws Exception {
+        var storage = new FileStorageManager(directory.resolve("cache").toString(), null);
+        String originalTimeout = System.getProperty("http.request.timeout");
+        try {
+            System.setProperty("http.request.timeout", "0");
+            assertThrows(IllegalArgumentException.class, () -> BroadcastLifecycle.createManager(storage, null, new TestLogger()));
+            assertThrows(IOException.class, () -> storage.playerHistory().lastSeen("123"));
+        } finally {
+            if (originalTimeout == null) {
+                System.clearProperty("http.request.timeout");
+            } else {
+                System.setProperty("http.request.timeout", originalTimeout);
+            }
+            storage.close();
+        }
     }
 
     @Test
@@ -313,6 +376,7 @@ class SessionLifecycleTest {
         final ArrayDeque<Exception> failures = new ArrayDeque<>();
         int attempts;
         int writes;
+        int shutdowns;
         boolean writable;
 
         TestBootstrapManager() {
@@ -349,6 +413,7 @@ class SessionLifecycleTest {
 
         @Override
         public void shutdown() {
+            shutdowns++;
             super.shutdown();
             clock.shutdownNow();
         }
@@ -1077,6 +1142,59 @@ class SessionLifecycleTest {
             assertSame(manager.children.getLast(), manager.activeSubSessions().get("account"));
             assertEquals("[\"account\"]", manager.storageManager().subSessions());
             assertEquals("replacement cache", manager.storageManager().subSession("account").cache());
+        }
+    }
+
+    @Test
+    void incompleteRemovalBlocksReAddUntilCleanupSucceedsAfterRestart(@TempDir Path directory) throws Exception {
+        String id = ".Legacy-Account_2.7";
+        Path account = directory.resolve("cache").resolve(id);
+        Path authCache = account.resolve("cache.json");
+        Path blocked = account.resolve("lastSessionResponse.json");
+        Path unrelated = account.resolve("notes.txt");
+        AccountChild retired;
+        try (var manager = new AccountPrimary(directory)) {
+            manager.inits.add(child -> child.completeLogin("old auth"));
+            manager.addSubSession(id);
+            manager.logins.advance(Duration.ZERO);
+            retired = manager.children.getFirst();
+            Files.createDirectory(blocked);
+            Files.writeString(unrelated, "preserve");
+
+            manager.removeSubSession(id);
+            manager.clock.advance(Duration.ZERO);
+            var log = (TestLogger) manager.logger();
+            assertTrue(log.messages.contains("Failed to remove sub-session " + id));
+            assertEquals("[]", manager.storageManager().subSessions());
+            assertTrue(manager.activeSubSessions().isEmpty());
+            assertTrue(retired.isStopped());
+            assertThrows(AuthenticationCancelledException.class, retired::getAuthManager);
+            assertThrows(IOException.class, () -> retired.storageManager().cache("late auth"));
+            assertFalse(Files.exists(authCache));
+        }
+
+        try (var manager = new AccountPrimary(directory)) {
+            manager.addSubSession(id);
+            assertTrue(manager.logins.tasks.isEmpty());
+            assertTrue(((TestLogger) manager.logger()).messages.stream()
+                .anyMatch(message -> message.startsWith("Cleanup is pending for sub-session " + id)));
+
+            Files.delete(blocked);
+            manager.removeSubSession(id);
+            manager.clock.advance(Duration.ZERO);
+            assertTrue(((TestLogger) manager.logger()).messages.contains("Removed sub-session with ID " + id));
+            assertEquals("preserve", Files.readString(unrelated));
+
+            manager.inits.add(child -> {
+                assertEquals("", child.storageManager().cache());
+                child.completeLogin("new auth");
+            });
+            manager.addSubSession(id);
+            manager.logins.advance(Duration.ZERO);
+            assertSame(manager.children.getFirst(), manager.activeSubSessions().get(id));
+            assertThrows(IOException.class, () -> retired.storageManager().cache("late auth"));
+            assertEquals("new auth", Files.readString(authCache));
+            assertEquals("preserve", Files.readString(unrelated));
         }
     }
 

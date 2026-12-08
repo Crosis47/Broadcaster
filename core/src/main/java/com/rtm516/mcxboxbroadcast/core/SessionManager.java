@@ -50,7 +50,6 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 
 /**
  * Simple manager to authenticate and create sessions on Xbox
@@ -268,7 +267,10 @@ public class SessionManager extends SessionManagerCore {
                 }
                 validateSubSessionId(account.id);
                 if (!account.saved) {
-                    updateSavedSubSessions(ids -> ids.add(account.id));
+                    Set<String> saved = savedSubSessions();
+                    if (saved.add(account.id)) {
+                        saveSubSessions(saved);
+                    }
                     account.saved = true;
                 }
                 attempt.published = true;
@@ -435,20 +437,8 @@ public class SessionManager extends SessionManagerCore {
         return ids;
     }
 
-    /**
-     * Modify and save the list of saved sub-session IDs while holding the account lock.
-     *
-     * @param update The change to make to the list
-     * @return If the update changed the list
-     */
-    private boolean updateSavedSubSessions(Predicate<Set<String>> update) throws IOException {
-        Set<String> ids = savedSubSessions();
-        if (!update.test(ids)) {
-            return false;
-        }
-
+    private void saveSubSessions(Set<String> ids) throws IOException {
         storageManager().subSessions(SAVED_SESSIONS_GSON.toJson(ids));
-        return true;
     }
 
     @Override
@@ -937,6 +927,10 @@ public class SessionManager extends SessionManagerCore {
 
                 boolean saved = savedSubSessions().contains(id);
                 StorageManager storage = storageManager().subSession(id);
+                if (!saved && storage.removalPending()) {
+                    coreLogger.error("Cleanup is pending for sub-session " + id + ". Run remove again before adding it.");
+                    return;
+                }
                 coreLogger.info("Starting login for sub-session " + id + "...");
                 startSubSession(new SubSessionAccount(id, storage, saved));
             } catch (IOException e) {
@@ -975,11 +969,16 @@ public class SessionManager extends SessionManagerCore {
                     return;
                 }
                 StorageManager storage = expected == null ? storageManager().subSession(id) : expected.storage;
-                // A failed read or save leaves the running account and its cache intact.
-                boolean wasSaved = updateSavedSubSessions(ids -> ids.remove(id));
-                if (expected == null && !wasSaved) {
+                Set<String> saved = savedSubSessions();
+                boolean wasSaved = saved.remove(id);
+                if (expected == null && !wasSaved && !storage.removalPending()) {
                     coreLogger.error("Sub-session does not exist with that ID");
                     return;
+                }
+                // Keep the saved list authoritative if this write fails or the process stops here.
+                storage.markRemovalPending();
+                if (wasSaved) {
+                    saveSubSessions(saved);
                 }
                 if (expected != null) {
                     child = retireSubSessionAttempt(expected);

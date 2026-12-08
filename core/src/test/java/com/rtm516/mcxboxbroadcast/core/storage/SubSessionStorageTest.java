@@ -12,6 +12,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -145,6 +146,17 @@ class SubSessionStorageTest {
         } finally {
             Files.delete(artifact);
         }
+
+        Path marker = account.resolve(".removal-pending");
+        redirectDirectory(marker, outside);
+        try {
+            assertThrows(IOException.class, handle::removalPending);
+            assertThrows(IOException.class, handle::markRemovalPending);
+            assertThrows(IOException.class, handle::cleanup);
+            assertEquals("outside", Files.readString(sentinel));
+        } finally {
+            Files.delete(marker);
+        }
     }
 
     @Test
@@ -160,6 +172,11 @@ class SubSessionStorageTest {
         try (var entries = Files.list(root)) {
             assertEquals(2, entries.count());
         }
+
+        storage = new TestFileStorage(root);
+        assertEquals("Removed sub-session with ID " + LEGACY_ID, remove(LEGACY_ID));
+        assertEquals("[]", Files.readString(savedList));
+        assertFalse(Files.exists(account));
     }
 
     @ParameterizedTest
@@ -190,16 +207,28 @@ class SubSessionStorageTest {
     }
 
     @Test
-    void cleanupFailureLeavesUnrelatedFilesAndDoesNotReportSuccess() throws Exception {
+    void cleanupFailureCanBeRetriedAfterRestartWithoutTouchingUnrelatedFiles() throws Exception {
         Path account = createLegacyAccount();
         Path authCache = account.resolve("cache.json");
-        Files.delete(authCache);
-        Files.createDirectory(authCache);
-        Path sentinel = Files.writeString(authCache.resolve("sentinel"), "preserve");
+        Path sentinel = Files.writeString(account.resolve("sentinel"), "preserve");
+        storage.deniedDeletion = authCache;
 
         assertEquals("Failed to remove sub-session " + LEGACY_ID, remove(LEGACY_ID));
         assertEquals("[]", Files.readString(savedList));
+        assertEquals("legacy auth", Files.readString(authCache));
         assertEquals("preserve", Files.readString(sentinel));
+
+        storage = new TestFileStorage(root);
+        storage.deniedDeletion = authCache;
+        assertEquals("Failed to remove sub-session " + LEGACY_ID, remove(LEGACY_ID));
+        assertEquals("legacy auth", Files.readString(authCache));
+
+        storage.deniedDeletion = null;
+        assertEquals("Removed sub-session with ID " + LEGACY_ID, remove(LEGACY_ID));
+        assertFalse(Files.exists(authCache));
+        assertEquals("preserve", Files.readString(sentinel));
+        assertEquals("[]", Files.readString(savedList));
+        assertEquals("Sub-session does not exist with that ID", remove(LEGACY_ID));
     }
 
     private void redirectDirectory(Path link, Path target) throws IOException, InterruptedException {
@@ -238,8 +267,10 @@ class SubSessionStorageTest {
     }
 
     private static final class TestFileStorage extends FileStorageManager {
+        private final Path savedListPath;
         private boolean failReplacement;
         private Path replacementTarget;
+        private Path deniedDeletion;
 
         private TestFileStorage(Path root) {
             super(root, root.resolve("screenshot.jpg").toString(), new StorageManager.PlayerHistoryStorage() {
@@ -247,17 +278,28 @@ class SubSessionStorageTest {
                 @Override public void lastSeen(String xuid, Instant time) { throw new AssertionError("Unexpected player history write"); }
                 @Override public void clear(String xuid) { throw new AssertionError("Unexpected player history delete"); }
             });
+            savedListPath = root.resolve("sub_sessions.json");
         }
 
         @Override
         void replace(Path staged, Path target) throws IOException {
-            replacementTarget = target;
-            if (failReplacement) {
-                assertEquals(target.getParent(), staged.getParent());
-                assertEquals("[]", Files.readString(staged));
-                throw new AtomicMoveNotSupportedException(staged.toString(), target.toString(), "simulated");
+            if (target.equals(savedListPath)) {
+                replacementTarget = target;
+                if (failReplacement) {
+                    assertEquals(target.getParent(), staged.getParent());
+                    assertEquals("[]", Files.readString(staged));
+                    throw new AtomicMoveNotSupportedException(staged.toString(), target.toString(), "simulated");
+                }
             }
             super.replace(staged, target);
+        }
+
+        @Override
+        void deleteOwnedFile(Path path) throws IOException {
+            if (path.equals(deniedDeletion)) {
+                throw new AccessDeniedException(path.toString());
+            }
+            super.deleteOwnedFile(path);
         }
     }
 

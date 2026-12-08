@@ -23,8 +23,15 @@ public interface StorageManager extends AutoCloseable {
     /** Resolves an account without creating its directory. */
     StorageManager subSession(String id) throws IOException;
 
+    /** Records cleanup intent before the parent removes this account from the saved list. */
+    void markRemovalPending() throws IOException;
+
+    /** The saved list is authoritative if the account is still listed. */
+    boolean removalPending() throws IOException;
+
     File screenshot();
 
+    /** Retires this sub-session handle and removes its owned files. Safe to retry. */
     void cleanup() throws IOException;
 
     PlayerHistoryStorage playerHistory();

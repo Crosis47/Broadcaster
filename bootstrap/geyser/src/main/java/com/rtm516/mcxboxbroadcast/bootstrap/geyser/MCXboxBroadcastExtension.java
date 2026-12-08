@@ -23,6 +23,7 @@ import org.geysermc.geyser.api.extension.Extension;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
@@ -140,19 +141,9 @@ public class MCXboxBroadcastExtension implements Extension {
 
         logger.info("Starting MCXboxBroadcast Extension " + BuildData.VERSION + " for Bedrock " + Constants.BEDROCK_CODEC.getMinecraftVersion() + " (" + Constants.BEDROCK_CODEC.getProtocolVersion() + ")");
 
-        // Load the config file
-        File configFile = dataFolder().resolve("config.yml").toFile();
-
-        // Ensure the data folder exists
-        if (!dataFolder().toFile().exists()) {
-            if (!dataFolder().toFile().mkdirs()) {
-                logger.error("Failed to create data folder, extension will not start!");
-                this.disable();
-                return;
-            }
-        }
-
         try {
+            Files.createDirectories(dataFolder());
+            File configFile = dataFolder().resolve("config.yml").toFile();
             CoreConfig config = ConfigLoader.loadConfig(configFile, "Extension");
             var listener = this.geyserApi().bedrockListener();
             var geyserConfig = GeyserImpl.getInstance().config();
@@ -171,13 +162,15 @@ public class MCXboxBroadcastExtension implements Extension {
                 listener.secondaryMotd(), listener.primaryMotd(), this.geyserApi().onlineConnections().size(),
                 geyserConfig.motd().maxPlayers(), host, port);
             var notifications = new SlackNotificationManager(logger, config.notifications());
-            var broadcast = new BroadcastLifecycle(config,
-                () -> new SessionManager(new FileStorageManager(dataFolder().toString(),
+            var broadcast = new BroadcastLifecycle(config, logger,
+                () -> BroadcastLifecycle.createManager(new FileStorageManager(dataFolder().toString(),
                     dataFolder().resolve("screenshot.jpg").toString()), notifications, logger),
                 details, this::probeSignaling, generation -> {}, false);
-            broadcast.restart();
             lifecycle = broadcast;
-        } catch (IOException | IllegalArgumentException e) {
+            if (!broadcast.restart()) {
+                logger.info("Use the extension's console restart command after fixing setup.");
+            }
+        } catch (IOException | IllegalArgumentException | SecurityException e) {
             logger.error("Failed to configure MCXboxBroadcast Extension. " + e.getMessage());
             this.disable();
         }
