@@ -12,6 +12,7 @@ import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.handler.timeout.ReadTimeoutException;
 import io.netty.util.NetUtil;
+import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.ScheduledFuture;
 import org.cloudburstmc.netty.channel.nethernet.NetherNetConstants;
 import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPClientSignaling;
@@ -420,6 +421,10 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
         closeTransport();
     }
 
+    public Future<?> terminationFuture() {
+        return eventLoopGroup.terminationFuture();
+    }
+
     private boolean closeTransport() {
         synchronized (transportLock) {
             if (closed) {
@@ -430,16 +435,23 @@ public class HttpRelaySignaling extends NetherNetXboxRpcSignaling {
                 check.cancel(true);
             }
         }
-        try {
-            if (offerLoop.inEventLoop()) {
-                cancelOffers();
-            } else {
-                offerLoop.execute(this::cancelOffers);
-            }
-        } finally {
-            super.close();
+        if (offerLoop.inEventLoop()) {
+            closeOnEventLoop();
+        } else {
+            offerLoop.execute(this::closeOnEventLoop);
         }
         return true;
+    }
+
+    private void closeOnEventLoop() {
+        try {
+            cancelOffers();
+        } finally {
+            // Choose a zero quiet period before Cloudburst requests its default graceful shutdown.
+            // The event loop completes this task and queued channel cleanup before terminating.
+            eventLoopGroup.shutdownGracefully(0, 0, TimeUnit.SECONDS);
+            super.close();
+        }
     }
 
     private void cancelOffers() {

@@ -45,6 +45,8 @@ dependencies {
     // Commons eagerly probes for both codecs, even on uncompressed auth responses.
     runtimeOnly(libs.brotli.dec)
     runtimeOnly(libs.aircompressor)
+
+    testImplementation(libs.geyser.api) { isTransitive = false }
 }
 
 testing {

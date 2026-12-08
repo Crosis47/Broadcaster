@@ -28,6 +28,13 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 public class MCXboxBroadcastExtension implements Extension {
+    static {
+        // The extension bundles Java TLS only. Skip Netty's optional native class lookup
+        // before Geyser can warn and search other extensions. Shadow relocates this key
+        // along with Netty's property lookup, so Geyser's Netty keeps its own setting.
+        System.setProperty("io.netty.handler.ssl.noOpenSsl", "true");
+    }
+
     private volatile BroadcastLifecycle lifecycle;
     private boolean shuttingDown;
 

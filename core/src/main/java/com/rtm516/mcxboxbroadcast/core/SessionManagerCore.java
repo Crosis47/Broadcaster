@@ -18,6 +18,7 @@ import com.rtm516.mcxboxbroadcast.core.storage.StorageManager;
 import com.rtm516.mcxboxbroadcast.core.nethernet.HttpRelaySignaling;
 import io.netty.handler.codec.http.websocketx.WebSocketClientHandshakeException;
 import io.netty.handler.timeout.ReadTimeoutException;
+import io.netty.util.concurrent.Future;
 import net.lenni0451.commons.httpclient.exceptions.HttpRequestException;
 import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
 import net.raphimc.minecraftauth.bedrock.model.MinecraftSession;
@@ -32,6 +33,7 @@ import java.net.http.HttpResponse;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -56,6 +58,7 @@ public abstract class SessionManagerCore {
     private static final Duration RTA_RENEWAL_RETRY = Duration.ofMinutes(1);
     private static final Duration STABLE_CONNECTION = Duration.ofMinutes(1);
     private static final Duration SESSION_WRITE_RETRY = Duration.ofSeconds(2);
+    private static final long SIGNALING_SHUTDOWN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(8);
     private static final int DEFAULT_PRESENCE_HEARTBEAT = 300;
     private static final long MAX_RECOVERY_DELAY_MILLIS = 60_000;
 
@@ -80,6 +83,7 @@ public abstract class SessionManagerCore {
     protected boolean allowIpv6 = false;
 
     private HttpRelaySignaling signaling;
+    private final List<Future<?>> closingRelays = new ArrayList<>();
     // Lifecycle work and primary session writes share this object's monitor. Transport callbacks
     // enqueue work without taking it. Shutdown can cancel the worker before waiting for the monitor.
     private volatile ScheduledFuture<?> lifecycleTask;
@@ -1106,7 +1110,7 @@ public abstract class SessionManagerCore {
             throw new SessionCreationException("Unable to start NetherNet signaling", cause);
         } finally {
             if (signaling != replacement) {
-                replacement.close();
+                closeNetherNetRelay(replacement);
             }
         }
     }
@@ -1148,22 +1152,26 @@ public abstract class SessionManagerCore {
         if (task != null) {
             task.cancel(true);
         }
-        synchronized (this) {
-            initialized = false;
-            if (membershipTask != null) {
-                membershipTask.cancel(false);
-                membershipTask = null;
+        try {
+            synchronized (this) {
+                initialized = false;
+                if (membershipTask != null) {
+                    membershipTask.cancel(false);
+                    membershipTask = null;
+                }
+                if (lifecycleTask != null) {
+                    lifecycleTask.cancel(false);
+                    lifecycleTask = null;
+                }
+                recovering = false;
+                try {
+                    closeRtaWebsocket();
+                } finally {
+                    shutdownNetherNet();
+                }
             }
-            if (lifecycleTask != null) {
-                lifecycleTask.cancel(false);
-                lifecycleTask = null;
-            }
-            recovering = false;
-            try {
-                closeRtaWebsocket();
-            } finally {
-                shutdownNetherNet();
-            }
+        } finally {
+            awaitNetherNetShutdown();
         }
     }
 
@@ -1186,7 +1194,30 @@ public abstract class SessionManagerCore {
         if (signaling != null) {
             HttpRelaySignaling previous = signaling;
             signaling = null;
-            previous.close();
+            closeNetherNetRelay(previous);
+        }
+    }
+
+    private void closeNetherNetRelay(HttpRelaySignaling relay) {
+        closingRelays.removeIf(Future::isDone);
+        closingRelays.add(relay.terminationFuture());
+        relay.close();
+    }
+
+    private void awaitNetherNetShutdown() {
+        List<Future<?>> pending;
+        synchronized (this) {
+            pending = List.copyOf(closingRelays);
+        }
+        long deadline = System.nanoTime() + SIGNALING_SHUTDOWN_TIMEOUT_NANOS;
+        for (Future<?> termination : pending) {
+            if (!termination.awaitUninterruptibly(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) {
+                logger.warn("Timed out waiting for the NetherNet signaling event loop to stop");
+                break;
+            }
+        }
+        synchronized (this) {
+            closingRelays.removeIf(Future::isDone);
         }
     }
 
