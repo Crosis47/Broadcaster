@@ -1,11 +1,6 @@
 package com.rtm516.mcxboxbroadcast.core.models.ws;
 
 public enum MessageType {
-    // Subscribe = 1,
-    //  Unsubscribe,
-    //  Event,
-    //  Resync,
-
     Subscribe(1),
     Unsubscribe(2),
     Event(3),

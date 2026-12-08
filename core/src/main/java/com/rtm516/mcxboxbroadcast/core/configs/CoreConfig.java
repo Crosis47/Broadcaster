@@ -118,7 +118,7 @@ public interface CoreConfig {
     @ConfigSerializable
     interface FriendSyncConfig {
         @Comment("""
-            The amount of time in seconds to update session information
+            How often to poll for friend updates, in seconds
             Warning: This can be no lower than 20 due to Xbox rate limits""")
         @DefaultNumeric(60)
         @NumericRange(from = 20, to = Integer.MAX_VALUE)

@@ -1,6 +1,6 @@
 # MCXboxBroadcast
 [![License: GPL-3.0](https://img.shields.io/github/license/MCXboxBroadcast/Broadcaster)](LICENSE)
-[![Build Release](https://github.com/MCXboxBroadcast/Broadcaster/actions/workflows/release.yml/badge.svg)](https://github.com/MCXboxBroadcast/Broadcaster/actions/workflows/release.yml)
+[![Build Release](https://github.com/Crosis47/MC-XBOXLiveBroadcaster/actions/workflows/release.yml/badge.svg)](https://github.com/Crosis47/MC-XBOXLiveBroadcaster/actions/workflows/release.yml)
 [![Discord](https://img.shields.io/discord/1139621390908133396?label=discord&color=5865F2)](https://discord.gg/Tp3tA2kdCN)
 
 A simple tool that broadcasts an existing [Geyser](https://github.com/GeyserMC/Geyser)/Bedrock server over Xbox Live.
@@ -24,16 +24,20 @@ You use this project at your own risk, the contributors are not responsible for 
 ## Pterodactyl Panel
 There is an egg for easy instance creation supplied for [Pterodactyl Panel](https://pterodactyl.io/), this being `egg-m-c-xbox-broadcast.json`
 
+The egg updates and installs from the [fork's GitHub releases](https://github.com/Crosis47/MC-XBOXLiveBroadcaster/releases). Both downloads require a published fork release. Until then, use the standalone JAR from a local build.
+
 ## Docker
-There is a docker image available for the standalone version of the tool, this can be found at `ghcr.io/mcxboxbroadcast/standalone:latest`
+The fork's master release workflow publishes its standalone image to `ghcr.io/crosis47/standalone` for Linux AMD64 and ARM64, with build-number, `master`, and `latest` tags. The fork image is pending public availability. Run this once the package is published and accessible.
 
 ```bash
-docker run --rm -it -v /path/to/config:/opt/app/config ghcr.io/mcxboxbroadcast/standalone:latest
+docker run --rm -it -v /path/to/config:/opt/app/config ghcr.io/crosis47/standalone:latest
 ```
+
+The upstream image is available separately as `ghcr.io/mcxboxbroadcast/standalone:latest`.
 
 ## Installation
 ### Extension
-1. Download the latest release file `MCXboxBroadcastExtension.jar`
+1. Download `MCXboxBroadcastExtension.jar` from the fork's releases or build it locally
 2. Drop the extension into the Geyser `extensions` folder
 3. Restart the server
 4. Wait for the extension to start and present you with an authentication code
@@ -44,9 +48,9 @@ docker run --rm -it -v /path/to/config:/opt/app/config ghcr.io/mcxboxbroadcast/s
 8. Check the friends tab ingame and you should see the server listed
 
 ### Standalone
-1. Download the latest release file `MCXboxBroadcastStandalone.jar`
+1. Download `MCXboxBroadcastStandalone.jar` from the fork's releases or build it locally
 2. Start the jar file using `java -jar MCXboxBroadcastStandalone.jar`
-3. Wait for the extension to start and present you with an authentication code
+3. Wait for the standalone process to start and present you with an authentication code
     - `To sign in, use a web browser to open the page https://www.microsoft.com/link and enter the code XXXXXXXX to authenticate.`
 4. Follow the link and enter the code
 5. Login to the account you want to use
@@ -54,6 +58,16 @@ docker run --rm -it -v /path/to/config:/opt/app/config ghcr.io/mcxboxbroadcast/s
 7. Set `session.remote-address` and `session.remote-port` in `config.yml` to the target's NetherNet HTTP(S) signaling hostname and TCP port
 8. Restart the tool
 9. Check the friends tab ingame and you should see the server listed
+
+## Building from source
+
+Run `./gradlew build` with JDK 21 and a discoverable JDK 17 for the build-logic toolchain. Core and standalone production code compile with the Java 17 API target. The Geyser extension and test fixtures target Java 21. The two runnable artifacts are in `bootstrap/standalone/build/libs` and `bootstrap/geyser/build/libs`. Use `-PuseMavenLocal=true` when testing a locally published dependency.
+
+OpenCollab snapshots are required for Cloudburst Bedrock codec and NetherNet transport, Geyser 2.12.1, and Geyser's Configurate fork. The direct dependencies use timestamped builds in `gradle/libs.versions.toml`. The upstream POMs also reference snapshots of Cloudburst protocol/transport common and math, Configurate core, Geyser common, and Geyser events. Update the Modrinth Java Edition target alongside the Geyser build and verify it against the [Geyser version catalog](https://github.com/GeyserMC/Geyser/blob/dad26db885a0a5ef53f244a4e1b635b5f275d7a2/gradle/libs.versions.toml) and [published Modrinth metadata](https://modrinth.com/plugin/mcxboxbroadcast/version/166).
+
+Both JARs ship SQLite JNI for glibc Linux x86-64/ARM64, Windows x86-64/ARM64, macOS x86-64/ARM64, and FreeBSD x86-64. Standalone bundles JLine with JNA for these platforms and uses the stock Log4j console and file configuration. The native libraries need a writable, loadable temporary directory. The Geyser host supplies its API and logging implementation. The extension isolates the Cloudburst transport and protocol, Netty, and the Java Brotli/Zstandard auth decoders. Cloudburst math keeps its service names for lookup by the host thread.
+
+Rerun a failed master release from the original Actions run to recover the same version while its tag is the latest numbered tag. A retry repairs a partial draft or reuses published GitHub assets. Modrinth verifies any existing upload against the released JAR. Modrinth publication and Manager dispatch are upstream-only.
 
 ### NetherNet signaling endpoint
 

@@ -9,7 +9,9 @@ plugins {
 }
 
 repositories {
-    mavenLocal()
+    if (providers.gradleProperty("useMavenLocal").map(String::toBoolean).getOrElse(false)) {
+        mavenLocal()
+    }
     maven("https://repo.maven.apache.org/maven2/")
     maven("https://repo.opencollab.dev/maven-releases/")
     maven("https://repo.opencollab.dev/maven-snapshots/")
@@ -30,6 +32,12 @@ publishing {
 
 tasks.withType<JavaCompile>() {
     options.encoding = "UTF-8"
+    options.release.set(provider { java.targetCompatibility.majorVersion.toInt() })
+}
+
+tasks.named<JavaCompile>("compileTestJava") {
+    // CI runs the test fixtures on Java 21, including tests of Java 17 production code.
+    options.release.set(21)
 }
 
 tasks.withType<Javadoc>() {

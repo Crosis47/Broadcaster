@@ -2,7 +2,7 @@ FROM eclipse-temurin:21-jdk
 
 RUN apt-get update && apt-get install -y libstdc++6
 
-RUN chmod 777 -R /tmp && chmod o+t -R /tmp
+RUN chmod 1777 /tmp
 
 RUN useradd -d /opt/app -m app
 

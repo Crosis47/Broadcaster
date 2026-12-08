@@ -2,7 +2,7 @@
     "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PANEL",
     "meta": {
         "version": "PLCN_v3",
-        "update_url": "https://raw.githubusercontent.com/MCXboxBroadcast/Broadcaster/refs/heads/master/egg-m-c-xbox-broadcast.json"
+        "update_url": "https://github.com/Crosis47/MC-XBOXLiveBroadcaster/releases/latest/download/egg-m-c-xbox-broadcast.json"
     },
     "exported_at": "2026-04-27T10:20:18+00:00",
     "name": "MCXboxBroadcast",
@@ -19,7 +19,7 @@
     },
     "file_denylist": [],
     "startup_commands": {
-        "Default": "java -Xms128M -Xmx{{SERVER_MEMORY}}M -jar {{SERVER_JARFILE}}"
+        "Default": "java -Xms128M -Xmx{{SERVER_MEMORY}}M -jar \"{{SERVER_JARFILE}}\""
     },
     "config": {
         "files": "{}",
@@ -29,7 +29,7 @@
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/ash\r\n# MCXboxBroadcast install script.\r\n#\r\n# Server Files: /mnt/server\r\ncd /mnt/server\r\ncurl -L -o ${SERVER_JARFILE} https://github.com/MCXboxBroadcast/Broadcaster/releases/latest/download/MCXboxBroadcastStandalone.jar",
+            "script": "#!/bin/ash\r\nset -eu\r\nexport LC_ALL=C\r\n\r\njar=${SERVER_JARFILE:-}\r\ncase \"$jar\" in\r\n    [!A-Za-z0-9]*|*[!A-Za-z0-9._-]*|'')\r\n        echo \"SERVER_JARFILE must be a simple .jar filename\" >&2\r\n        exit 1\r\n        ;;\r\n    *.jar) ;;\r\n    *)\r\n        echo \"SERVER_JARFILE must end in .jar\" >&2\r\n        exit 1\r\n        ;;\r\nesac\r\n\r\ncd /mnt/server\r\napk add --no-cache unzip\r\ndownload=$(mktemp ./.broadcaster.XXXXXX)\r\ntrap 'rm -f \"$download\"' EXIT\r\ntrap 'exit 1' HUP INT TERM\r\n\r\nstatus=$(curl --fail --silent --show-error --location --retry 3 --output \"$download\" \\\r\n    --write-out '%{http_code}' \\\r\n    'https://github.com/Crosis47/MC-XBOXLiveBroadcaster/releases/latest/download/MCXboxBroadcastStandalone.jar')\r\ncase \"$status\" in\r\n    2[0-9][0-9]) ;;\r\n    *) echo \"Broadcaster download returned HTTP $status\" >&2; exit 1 ;;\r\nesac\r\n\r\nunzip -tq \"$download\"\r\nmanifest=$(unzip -p \"$download\" META-INF/MANIFEST.MF)\r\nmain_class=com.rtm516.mcxboxbroadcast.bootstrap.standalone.StandaloneMain\r\n# Manifest attributes may continue on a line beginning with a space.\r\nif ! printf '%s\\n' \"$manifest\" | awk -v main=\"Main-Class: $main_class\" '\r\n    { sub(/\\r$/, \"\") }\r\n    /^ / { attribute = attribute substr($0, 2); next }\r\n    attribute == main { found = 1 }\r\n    /^$/ { exit }\r\n    { attribute = $0 }\r\n    END { exit !(found || attribute == main) }\r\n'; then\r\n    echo \"The download is not the Broadcaster standalone JAR\" >&2\r\n    exit 1\r\nfi\r\nunzip -p \"$download\" com/rtm516/mcxboxbroadcast/bootstrap/standalone/StandaloneMain.class >/dev/null\r\nchmod 0644 \"$download\"\r\nmv -fT \"$download\" \"./$jar\"\r\n",
             "container": "ghcr.io/pelican-eggs/installers:alpine",
             "entrypoint": "ash"
         }
@@ -45,7 +45,8 @@
             "user_editable": true,
             "rules": [
                 "required",
-                "string"
+                "string",
+                "regex:/\\A[A-Za-z0-9][A-Za-z0-9._-]*\\.jar\\z/"
             ]
         }
     ]

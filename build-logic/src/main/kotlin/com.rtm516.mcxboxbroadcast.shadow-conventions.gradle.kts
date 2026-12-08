@@ -8,22 +8,38 @@ tasks {
         archiveClassifier.set("")
         archiveVersion.set("")
 
-        // We only ship for glibc Linux x86_64/aarch64, FreeBSD x86_64, Windows x86_64/aarch64 and macOS x86_64/arm64
+        mergeServiceFiles()
+        filesMatching("META-INF/services/**") {
+            duplicatesStrategy = DuplicatesStrategy.INCLUDE
+        }
 
-        // Strip sqlite-jdbc natives for every other platform
-        listOf(
-            "FreeBSD/aarch64", "FreeBSD/x86", "Linux-Android", "Linux-Musl",
-            "Linux/arm", "Linux/armv6", "Linux/armv7", "Linux/ppc64", "Linux/riscv64", "Linux/x86",
-            "Windows/armv7", "Windows/x86"
-        ).forEach { exclude("org/sqlite/native/$it/**") }
+        append("META-INF/io.netty.versions.properties")
+        filesMatching("META-INF/io.netty.versions.properties") {
+            duplicatesStrategy = DuplicatesStrategy.INCLUDE
+        }
 
-        // Strip JNA natives for every other platform
-        listOf(
-            "aix-ppc", "aix-ppc64", "freebsd-x86", "linux-arm", "linux-armel",
-            "linux-loongarch64", "linux-mips64el", "linux-ppc", "linux-ppc64le", "linux-riscv64",
-            "linux-s390x", "linux-x86", "openbsd-x86", "openbsd-x86-64", "sunos-sparc",
-            "sunos-sparcv9", "sunos-x86", "sunos-x86-64", "win32-x86"
-        ).forEach { exclude("com/sun/jna/$it/**") }
+        // Each JNI library names platforms differently. Keep the supported OS/architecture pairs.
+        val nativePlatforms = mapOf(
+            "org/sqlite/native/" to setOf(
+                "FreeBSD/x86_64", "Linux/aarch64", "Linux/x86_64",
+                "Mac/aarch64", "Mac/x86_64", "Windows/aarch64", "Windows/x86_64"
+            ),
+            "com/sun/jna/" to setOf(
+                "freebsd-x86-64", "linux-aarch64", "linux-x86-64",
+                "darwin-aarch64", "darwin-x86-64", "win32-aarch64", "win32-x86-64"
+            ),
+            "org/jline/nativ/" to setOf(
+                "FreeBSD/x86_64", "Linux/arm64", "Linux/x86_64",
+                "Mac/arm64", "Mac/x86_64", "Windows/arm64", "Windows/x86_64"
+            )
+        )
+        val nativeExtensions = setOf("so", "dll", "dylib", "jnilib")
+        exclude { entry ->
+            entry.name.substringAfterLast('.') in nativeExtensions &&
+                nativePlatforms.any { (prefix, supported) ->
+                    entry.path.startsWith(prefix) && entry.path.removePrefix(prefix).substringBeforeLast('/') !in supported
+                }
+        }
     }
 
     build {

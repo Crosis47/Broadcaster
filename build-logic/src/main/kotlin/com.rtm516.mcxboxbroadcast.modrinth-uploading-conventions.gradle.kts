@@ -2,29 +2,39 @@ plugins {
     id("com.modrinth.minotaur")
 }
 
-// Ensure that the readme is synched
-tasks.modrinth.get().dependsOn(tasks.modrinthSyncBody)
+val modrinthToken = providers.environmentVariable("MODRINTH_TOKEN")
+val buildNumber = providers.environmentVariable("BUILD_NUMBER")
+val validateModrinthRelease by tasks.registering {
+    doLast {
+        check(!modrinthToken.orNull.isNullOrBlank()) { "MODRINTH_TOKEN is required for publication" }
+        val number = buildNumber.orNull
+        check(number?.matches(Regex("[1-9][0-9]*")) == true && number.toIntOrNull() != null) {
+            "BUILD_NUMBER must be a positive 32-bit integer for publication"
+        }
+    }
+}
 
-// Follow whatever Java Edition version Geyser currently supports
-val geyserMinecraftVersion = providers.of(GeyserMinecraftVersion::class) {
-    parameters.catalogUrl.set("https://raw.githubusercontent.com/GeyserMC/Geyser/master/gradle/libs.versions.toml")
-    parameters.fallback.set("26.2")
+tasks.modrinthSyncBody {
+    dependsOn(validateModrinthRelease)
+}
+tasks.modrinth {
+    dependsOn(tasks.modrinthSyncBody)
 }
 
 modrinth {
-    token.set(System.getenv("MODRINTH_TOKEN") ?: "") // Even though this is the default value, apparently this prevents GitHub Actions caching the token?
-    debugMode.set(System.getenv("MODRINTH_TOKEN") == null)
+    token.set(modrinthToken.orElse(""))
     projectId.set("mcxboxbroadcast")
-    versionName.set("Build " + System.getenv("BUILD_NUMBER"))
-    versionNumber.set(System.getenv("BUILD_NUMBER"))
+    versionName.set(buildNumber.map { "Build $it" })
+    versionNumber.set(buildNumber)
     versionType.set("release")
-    var releaseNotes = rootProject.file("release_notes.md")
+    val releaseNotes = rootProject.file("release_notes.md")
     changelog.set(releaseNotes.exists().let {
         if (it) releaseNotes.readText() else ""
     })
-    gameVersions.add(geyserMinecraftVersion)
+    val catalog = the<VersionCatalogsExtension>().named("libs")
+    gameVersions.add(catalog.findVersion("geyser-minecraft").get().requiredVersion)
     loaders.addAll("geyser")
-    failSilently.set(true)
+    failSilently.set(false)
 
     syncBodyFrom.set(rootProject.file("README.md").readText())
 }

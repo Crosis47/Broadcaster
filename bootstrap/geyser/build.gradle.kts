@@ -24,18 +24,23 @@ relocate("net.lenni0451.commons.gson")
 relocate("org.brotli.dec")
 relocate("io.airlift.compress")
 
-configurations.all {
-    resolutionStrategy {
-        // Force our version of MinecraftAuth to prevent using v5 from Geyser
-        force(libs.minecraftauth)
-    }
-}
+// Xbox signaling and its codec never cross the Geyser API boundary.
+// Cloudburst's math services use the host thread's context class loader.
+relocate("org.cloudburstmc.netty")
+relocate("org.cloudburstmc.protocol")
+relocate("org.cloudburstmc.nbt")
+relocate("io.netty")
 
 java.sourceCompatibility = JavaVersion.VERSION_21
 
 dependencies {
     api(project(":core"))
-    compileOnly(libs.bundles.geyser)
+    compileOnly(libs.bundles.geyser) {
+        exclude(group = "io.netty")
+        exclude(group = "org.cloudburstmc.protocol")
+        exclude(group = "org.cloudburstmc.netty")
+        exclude(group = "net.raphimc", module = "MinecraftAuth")
+    }
 
     // Commons eagerly probes for both codecs, even on uncompressed auth responses.
     runtimeOnly(libs.brotli.dec)
@@ -68,7 +73,8 @@ sourceSets {
 }
 
 modrinth {
-    uploadFile.set(tasks.getByPath("shadowJar"))
+    val releasedJar = providers.gradleProperty("modrinthJar").orNull
+    uploadFile.set(if (releasedJar == null) tasks.getByPath("shadowJar") else rootProject.file(releasedJar))
 }
 
 nameJar("MCXboxBroadcastExtension")

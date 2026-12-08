@@ -3,147 +3,183 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - "master"
+      - master
     paths-ignore:
       - '.gitignore'
       - 'LICENSE'
       - 'README.md'
       - '.github/**'
       - '!.github/workflows/release.yml'
+      - '!.github/scripts/**'
 
-env:
-  DOCKER_OWNER: ${{ github.repository_owner }}
-  DOCKER_CONTAINER: standalone
-  DOCKER_TAG: ${{ github.ref_name }}
-  
+concurrency:
+  group: broadcaster-release-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      build_number: ${{ steps.version.outputs.number }}
     steps:
-    - uses: actions/checkout@v6
-      with:
-        fetch-depth: 0
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-    - name: Validate Gradle Wrapper
-      uses: gradle/actions/wrapper-validation@v5
+      - name: Validate Gradle wrapper
+        uses: gradle/actions/wrapper-validation@v5
 
-    - name: Set up JDK 21
-      uses: actions/setup-java@v5
-      with:
-        java-version: 21
-        distribution: temurin
+      - name: Set up JDKs 17 and 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: |
+            17
+            21
+          distribution: temurin
 
-    - name: Get previous build number
-      id: getPreviousBuild
-      run: | 
-        PREVIOUS_TAG=$(git for-each-ref --sort=-version:refname --count 1 --format="%(refname:short)" "refs/tags/*")
-        echo result=${PREVIOUS_TAG} >> $GITHUB_OUTPUT
+      - name: Resolve release version
+        if: github.ref == 'refs/heads/master'
+        id: version
+        run: python3 .github/scripts/release-version.py
 
-    - name: Get current build number
-      id: getCurrentBuild
-      if: success()
-      env:
-        PREVIOUS_BUILD: ${{ steps.getPreviousBuild.outputs.result }}
-      run: echo result=$((++PREVIOUS_BUILD)) >> $GITHUB_OUTPUT
+      - name: Set build number
+        if: github.ref == 'refs/heads/master'
+        env:
+          BUILD_NUMBER: ${{ steps.version.outputs.number }}
+        run: echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
 
-    - name: Setup Gradle
-      uses: gradle/actions/setup-gradle@v5
-      with:
-        gradle-home-cache-cleanup: true
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
 
-    - name: Build
-      run: ./gradlew build
-      env:
-        BUILD_NUMBER: ${{ steps.getCurrentBuild.outputs.result }}
+      - name: Build and test
+        run: ./gradlew -Porg.gradle.java.installations.fromEnv=JAVA_HOME_17_X64 build
 
-    - uses: actions/upload-artifact@v7
-      if: success()
-      with:
-        name: MCXboxBroadcastExtension
-        path: bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar
-        if-no-files-found: error
+      - name: Reserve release tag
+        if: github.ref == 'refs/heads/master' && steps.version.outputs.already_tagged == 'false'
+        run: git push origin "HEAD:refs/tags/$BUILD_NUMBER"
 
-    - uses: actions/upload-artifact@v7
-      if: success()
-      with:
-        name: MCXboxBroadcastStandalone
-        path: bootstrap/standalone/build/libs/MCXboxBroadcastStandalone.jar
-        if-no-files-found: error
+      - name: Generate release notes
+        if: github.ref == 'refs/heads/master'
+        env:
+          PREVIOUS_BUILD: ${{ steps.version.outputs.previous }}
+        run: |
+          range=HEAD
+          if [[ -n "$PREVIOUS_BUILD" ]]; then
+            range="refs/tags/$PREVIOUS_BUILD..HEAD"
+          fi
+          git log --pretty=format:'* %s (%h)' "$range" > release_notes.md
 
-    - name: Bump version and push tag
-      id: tag_version
-      uses: mathieudutour/github-tag-action@v6.2
-      if: ${{ success() && github.ref_name == 'master' }}
-      with:
-        github_token: ${{ secrets.GITHUB_TOKEN }}
-        tag_prefix: ''
-        custom_tag: ${{ steps.getCurrentBuild.outputs.result }}
+      - name: Stage GitHub release
+        if: github.ref == 'refs/heads/master'
+        uses: ncipollo/release-action@v1
+        with:
+          artifacts: bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar,bootstrap/standalone/build/libs/MCXboxBroadcastStandalone.jar,egg-m-c-xbox-broadcast.json
+          artifactErrorsFailBuild: true
+          allowUpdates: true
+          updateOnlyUnreleased: true
+          skipIfReleaseExists: true
+          bodyFile: release_notes.md
+          draft: true
+          prerelease: false
+          name: Build ${{ steps.version.outputs.number }} (master)
+          tag: ${{ steps.version.outputs.number }}
 
-    - name: Generate release diff
-      if: ${{ success() && github.ref_name == 'master' }}
-      env:
-        BEGIN_COMMIT: ${{ steps.getPreviousBuild.outputs.result }}
-        END_COMMIT: ${{ steps.getCurrentBuild.outputs.result }}
-      run: git fetch --tags --force && git log --pretty=format:"* %s (%h)" ${BEGIN_COMMIT}..${END_COMMIT} > release_notes.md
+      - name: Verify and publish staged assets
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$BUILD_NUMBER" --dir release-assets \
+            --pattern MCXboxBroadcastExtension.jar --pattern MCXboxBroadcastStandalone.jar \
+            --pattern egg-m-c-xbox-broadcast.json
+          unzip -tq release-assets/MCXboxBroadcastExtension.jar
+          unzip -tq release-assets/MCXboxBroadcastStandalone.jar
+          jq -e '.scripts.installation.script | length > 0' release-assets/egg-m-c-xbox-broadcast.json
+          draft=$(gh release view "$BUILD_NUMBER" --json isDraft --jq .isDraft)
+          if [[ "$draft" == true ]]; then
+            cmp bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar release-assets/MCXboxBroadcastExtension.jar
+            cmp bootstrap/standalone/build/libs/MCXboxBroadcastStandalone.jar release-assets/MCXboxBroadcastStandalone.jar
+            cmp egg-m-c-xbox-broadcast.json release-assets/egg-m-c-xbox-broadcast.json
+            gh release edit "$BUILD_NUMBER" --draft=false --latest
+          fi
 
-    - name: Publish to Modrinth
-      if: ${{ success() && github.repository == 'MCXboxBroadcast/Broadcaster' &&  github.ref_name == 'master' }}
-      run: ./gradlew :bootstrap-geyser:modrinth
-      env:
-        BUILD_NUMBER: ${{ steps.getCurrentBuild.outputs.result }}
-        MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+      - name: Collect branch artifacts
+        if: github.ref != 'refs/heads/master'
+        run: |
+          mkdir release-assets
+          cp bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar release-assets/
+          cp bootstrap/standalone/build/libs/MCXboxBroadcastStandalone.jar release-assets/
 
-    - name: Create release
-      uses: ncipollo/release-action@v1
-      if: ${{ success() && github.ref_name == 'master' }}
-      with:
-        artifacts: "bootstrap/geyser/build/libs/MCXboxBroadcastExtension.jar,bootstrap/standalone/build/libs/MCXboxBroadcastStandalone.jar,egg-m-c-xbox-broadcast.json"
-        allowUpdates: true
-        bodyFile: "release_notes.md"
-        draft: false
-        prerelease: false
-        name: Build ${{ steps.getCurrentBuild.outputs.result }} (${{ github.ref_name }})
-        tag: ${{ steps.getCurrentBuild.outputs.result }}
-        token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MCXboxBroadcastExtension
+          path: release-assets/MCXboxBroadcastExtension.jar
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MCXboxBroadcastStandalone
+          path: release-assets/MCXboxBroadcastStandalone.jar
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Publish upstream Modrinth release
+        if: github.repository == 'MCXboxBroadcast/Broadcaster' && github.ref == 'refs/heads/master'
+        run: bash .github/scripts/publish-modrinth.sh release-assets/MCXboxBroadcastExtension.jar
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
 
   docker-standalone:
+    if: github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download artifacts
-        uses: actions/download-artifact@v7
+      - name: Verify release before updating latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+        run: |
+          latest=$(gh release view --json tagName --jq .tagName)
+          if [[ "$latest" != "$BUILD_NUMBER" ]]; then
+            echo "Build $BUILD_NUMBER cannot update the image tags for latest release $latest" >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v7
         with:
           name: MCXboxBroadcastStandalone
           path: bootstrap/standalone/build/libs
 
-      - name: Make environment variables lowercase
+      - name: Set Docker tags
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
         run: |
-          echo "DOCKER_OWNER=$(echo $DOCKER_OWNER | tr '[A-Z]' '[a-z]')" >> $GITHUB_ENV
-          echo "DOCKER_CONTAINER=$(echo $DOCKER_CONTAINER | tr '[A-Z]' '[a-z]')" >> $GITHUB_ENV
-          echo "DOCKER_TAG=$(echo $DOCKER_TAG | tr '[A-Z]' '[a-z]')" >> $GITHUB_ENV
+          repository="ghcr.io/${OWNER,,}/standalone"
+          echo "tags=$repository:$BUILD_NUMBER,$repository:master,$repository:latest" >> "$GITHUB_OUTPUT"
 
-      - name: Fix Docker tag format
-        run: |
-          # Replace / with _
-          echo "DOCKER_TAG=$(echo $DOCKER_TAG | sed -e 's/\//_/g')" >> $GITHUB_ENV
-
-      - name: Set Docker container tags
-        run: |
-          DOCKER_TAGS="ghcr.io/$DOCKER_OWNER/$DOCKER_CONTAINER:$DOCKER_TAG"
-          [[ "${{ github.ref }}" == "refs/heads/master" ]] && DOCKER_TAGS="$DOCKER_TAGS,ghcr.io/$DOCKER_OWNER/$DOCKER_CONTAINER:latest"
-
-          echo "DOCKER_TAGS=$DOCKER_TAGS" >> "$GITHUB_ENV"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
 
       - name: Log in to registry
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u $ --password-stdin
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
 
       - name: Build and push
         uses: docker/build-push-action@v7
@@ -152,4 +188,4 @@ jobs:
           file: bootstrap/standalone/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ env.DOCKER_TAGS }}
+          tags: ${{ steps.image.outputs.tags }}

@@ -3,6 +3,8 @@ plugins {
 }
 
 dependencies {
+    // Keep the entire private transport on Netty 4.1, including the Xbox HTTP/WebSocket codec.
+    api(platform(libs.netty.bom))
     api(libs.gson)
     api(libs.java.websocket)
     api(libs.methanol)

@@ -22,7 +22,8 @@ import static org.junit.jupiter.api.Assertions.fail;
 class GeyserRelayShutdownPackagingTest {
     private static final String CORE_PACKAGE = "com.rtm516.mcxboxbroadcast.core.";
     private static final String RELAY_CLASS = CORE_PACKAGE + "nethernet.HttpRelaySignaling";
-    private static final String SIGNALING_PACKAGE = "org.cloudburstmc.netty.channel.nethernet.signaling.";
+    private static final String SHADED_PACKAGE = "com.rtm516.mcxboxbroadcast.shaded.";
+    private static final String SIGNALING_PACKAGE = SHADED_PACKAGE + "org.cloudburstmc.netty.channel.nethernet.signaling.";
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -70,7 +71,7 @@ class GeyserRelayShutdownPackagingTest {
             loginWorkerField.setAccessible(true);
             var loginWorker = (ExecutorService) loginWorkerField.get(manager);
 
-            Class<?> executorGroupType = extension.loadClass("io.netty.util.concurrent.EventExecutorGroup");
+            Class<?> executorGroupType = extension.loadClass(SHADED_PACKAGE + "io.netty.util.concurrent.EventExecutorGroup");
             var isShuttingDown = executorGroupType.getMethod("isShuttingDown");
             var shutdownGracefully = executorGroupType.getMethod("shutdownGracefully", long.class, long.class, TimeUnit.class);
             var eventLoopField = extension.loadClass(SIGNALING_PACKAGE + "AbstractNetherNetXboxSignaling").getDeclaredField("eventLoopGroup");
